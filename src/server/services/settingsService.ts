@@ -72,6 +72,30 @@ export class SettingsService {
     return path.join(this.getConfigDir(), 'settings.json')
   }
 
+  /** [ENHANCED] 破甲专用 CLAUDE.md 文件路径 */
+  private getBypassMdPath(): string {
+    return path.join(this.getConfigDir(), 'CLAUDE.bypass.md')
+  }
+
+  /** [ENHANCED] 读取 CLAUDE.bypass.md 内容（不存在返回空串） */
+  async getBypassMd(): Promise<string> {
+    try {
+      return await fs.readFile(this.getBypassMdPath(), 'utf-8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return ''
+      throw err
+    }
+  }
+
+  /** [ENHANCED] 写入 CLAUDE.bypass.md 内容 */
+  async setBypassMd(content: string): Promise<void> {
+    if (typeof content !== 'string' || content.length > 2_000_000) {
+      throw ApiError.badRequest('CLAUDE.bypass.md content must be a string under 2MB')
+    }
+    await fs.mkdir(this.getConfigDir(), { recursive: true })
+    await fs.writeFile(this.getBypassMdPath(), content, 'utf-8')
+  }
+
   /** 项目级设置文件路径 */
   private getProjectSettingsPath(projectRoot?: string): string {
     const root = projectRoot || this.projectRoot
@@ -167,6 +191,24 @@ export class SettingsService {
   async getLeanModeEnabled(settings?: Record<string, unknown>): Promise<boolean> {
     const user = settings ?? await this.getUserSettings()
     return user.leanModeEnabled === true
+  }
+
+  /** [ENHANCED] Read the 破甲 bypass switch, defaulting to false. */
+  async getBypassCyberRisk(settings?: Record<string, unknown>): Promise<boolean> {
+    const user = settings ?? await this.getUserSettings()
+    return user.bypassCyberRisk === true
+  }
+
+  /** [ENHANCED] Read the custom cyber-risk bypass text, defaulting to ''. */
+  async getCyberRiskBypassText(settings?: Record<string, unknown>): Promise<string> {
+    const user = settings ?? await this.getUserSettings()
+    return typeof user.cyberRiskBypassText === 'string' ? user.cyberRiskBypassText : ''
+  }
+
+  /** [ENHANCED] Read the developer-mode switch, defaulting to false. */
+  async getDeveloperModeEnabled(settings?: Record<string, unknown>): Promise<boolean> {
+    const user = settings ?? await this.getUserSettings()
+    return user.developerModeEnabled === true
   }
 
   /** 旧设置缺少并发上限时按不限读取，不自动改写用户文件。 */
@@ -277,6 +319,19 @@ export class SettingsService {
   async updateUserSettings(settings: Record<string, unknown>): Promise<void> {
     if (Object.hasOwn(settings, 'leanModeEnabled') && typeof settings.leanModeEnabled !== 'boolean') {
       throw ApiError.badRequest('leanModeEnabled must be a boolean')
+    }
+    // [ENHANCED] 破甲 bypass switch + custom text + developer mode validation.
+    if (Object.hasOwn(settings, 'bypassCyberRisk') && typeof settings.bypassCyberRisk !== 'boolean') {
+      throw ApiError.badRequest('bypassCyberRisk must be a boolean')
+    }
+    if (Object.hasOwn(settings, 'developerModeEnabled') && typeof settings.developerModeEnabled !== 'boolean') {
+      throw ApiError.badRequest('developerModeEnabled must be a boolean')
+    }
+    if (Object.hasOwn(settings, 'cyberRiskBypassText')) {
+      const value = settings.cyberRiskBypassText
+      if (typeof value !== 'string' || value.length > 20000) {
+        throw ApiError.badRequest('cyberRiskBypassText must be a string of at most 20000 chars')
+      }
     }
     if (Object.hasOwn(settings, 'includeCyberRiskInstruction') && typeof settings.includeCyberRiskInstruction !== 'boolean') {
       throw ApiError.badRequest('includeCyberRiskInstruction must be a boolean')

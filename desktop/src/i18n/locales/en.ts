@@ -2682,6 +2682,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
 
   // Settings > About
   'settings.tab.about': 'About',
+  'settings.tab.developer': 'Developer',
   'settings.about.version': 'Version',
   'settings.about.changelog': 'Release Notes',
   'settings.about.repo': 'GitHub Repository',

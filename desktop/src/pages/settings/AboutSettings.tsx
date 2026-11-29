@@ -1,4 +1,4 @@
-import { useState, useEffect, type ReactNode } from 'react'
+import { useState, useEffect, useRef, type ReactNode } from 'react'
 import { ChevronDown, ChevronUp, ExternalLink, MessageSquareWarning } from 'lucide-react'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTranslation } from '../../i18n'
@@ -44,6 +44,25 @@ const SOCIAL_LINKS = [
 export function AboutSettings() {
   const t = useTranslation()
   const [version, setVersion] = useState('')
+  // [ENHANCED] Android-style easter egg: tap the version number 8 times to
+  // unlock the hidden Developer settings tab.
+  const developerModeEnabled = useSettingsStore((s) => s.developerModeEnabled)
+  const setDeveloperModeEnabled = useSettingsStore((s) => s.setDeveloperModeEnabled)
+  const versionTapCountRef = useRef(0)
+  const tapResetRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  function handleVersionTap() {
+    if (developerModeEnabled) return
+    if (tapResetRef.current) clearTimeout(tapResetRef.current)
+    versionTapCountRef.current += 1
+    if (versionTapCountRef.current >= 8) {
+      versionTapCountRef.current = 0
+      void setDeveloperModeEnabled(true)
+      return
+    }
+    tapResetRef.current = setTimeout(() => {
+      versionTapCountRef.current = 0
+    }, 700)
+  }
   const updateProxy = useSettingsStore((s) => s.updateProxy)
   const setUpdateProxy = useSettingsStore((s) => s.setUpdateProxy)
   const autoUpdateEnabled = useSettingsStore((s) => s.autoUpdateEnabled)
@@ -193,7 +212,13 @@ export function AboutSettings() {
             <div className="text-[15px] font-semibold text-[var(--color-text-primary)]">Claude Code Haha</div>
             {version && (
               <div className="mt-0.5 flex items-center gap-2 text-xs tabular-nums text-[var(--color-text-tertiary)]">
-                <span>{t('settings.about.version')} {version}</span>
+                <span
+                  onClick={handleVersionTap}
+                  className="cursor-default select-none"
+                  title={t('settings.about.version')}
+                >
+                  {t('settings.about.version')} {version}
+                </span>
                 <span aria-hidden="true">·</span>
                 <Button
                   variant="link"

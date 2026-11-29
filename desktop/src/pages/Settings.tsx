@@ -9,6 +9,7 @@ import {
   Globe,
   HeartPulse,
   Info,
+  Code2,
   MessageSquare,
   Mic,
   MousePointer2,
@@ -44,8 +45,10 @@ import { useUIStore, type SettingsTab } from '../stores/uiStore'
 import { AgentManager } from '../components/settings/AgentManager'
 import { H5AccessSettings } from './settings/H5AccessSettings'
 import { GeneralSettings } from './settings/GeneralSettings'
+import { DeveloperSettings } from './settings/DeveloperSettings'
 import { VoiceInputSettings } from './settings/VoiceInputSettings'
 import { AboutSettings } from './settings/AboutSettings'
+import { useSettingsStore } from '../stores/settingsStore'
 import { ProviderSettings } from './settings/ProviderSettings'
 
 export function Settings() {
@@ -86,6 +89,14 @@ const SETTINGS_NAV_ABOUT: SettingsNavEntry = {
   keywords: ['version', 'update', 'changelog', 'github', 'author', '关于', '版本', '更新'],
 }
 
+/** [ENHANCED] Hidden Developer entry — only shown when developerModeEnabled. */
+const SETTINGS_NAV_DEVELOPER: SettingsNavEntry = {
+  tab: 'developer',
+  icon: Code2,
+  label: 'settings.tab.developer',
+  keywords: ['developer', 'debug', 'bypass', '开发者', '调试', '破甲'],
+}
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
@@ -96,6 +107,8 @@ export function DesktopSettings() {
   const activeTab = useUIStore((s) => s.activeSettingsTab)
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
   const pendingSettingsTab = useUIStore((s) => s.pendingSettingsTab)
+  // [ENHANCED] Hidden Developer tab, unlocked via the version-number easter egg.
+  const developerModeEnabled = useSettingsStore((s) => s.developerModeEnabled)
   const contentRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const [navQuery, setNavQuery] = useState('')
@@ -141,10 +154,13 @@ export function DesktopSettings() {
 
   const filteredNav = useMemo(() => SETTINGS_NAV.filter(matchesEntry), [matchesEntry])
   const showAbout = matchesEntry(SETTINGS_NAV_ABOUT)
-  const visibleEntries = useMemo(
-    () => (showAbout ? [...filteredNav, SETTINGS_NAV_ABOUT] : filteredNav),
-    [filteredNav, showAbout],
-  )
+  const showDeveloper = developerModeEnabled && matchesEntry(SETTINGS_NAV_DEVELOPER)
+  const visibleEntries = useMemo(() => {
+    const next = [...filteredNav]
+    if (showAbout) next.push(SETTINGS_NAV_ABOUT)
+    if (showDeveloper) next.push(SETTINGS_NAV_DEVELOPER)
+    return next
+  }, [filteredNav, showAbout, showDeveloper])
 
   const selectTab = useCallback(
     (tab: SettingsTab) => {
@@ -238,6 +254,7 @@ export function DesktopSettings() {
                   <div aria-hidden="true" className="mx-2 my-2 h-px shrink-0 bg-[var(--color-border)]" />
                 )}
                 {showAbout && navItem(SETTINGS_NAV_ABOUT)}
+                {showDeveloper && navItem(SETTINGS_NAV_DEVELOPER)}
               </>
             )}
           </div>
@@ -268,6 +285,7 @@ export function DesktopSettings() {
             {activeTab === 'browserUse' && <BrowserUseSettings />}
             {activeTab === 'computerUse' && <ComputerUseSettings />}
             {activeTab === 'diagnostics' && <DiagnosticsSettings />}
+            {activeTab === 'developer' && <DeveloperSettings />}
             {activeTab === 'about' && <AboutSettings />}
           </div>
         </div>

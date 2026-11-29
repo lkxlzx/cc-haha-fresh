@@ -2683,6 +2683,7 @@ export const jp: Record<TranslationKey, string> = {
 
   // Settings > About
   'settings.tab.about': '情報',
+  'settings.tab.developer': '開発者',
   'settings.about.version': 'バージョン',
   'settings.about.changelog': 'リリースノート',
   'settings.about.repo': 'GitHub リポジトリ',

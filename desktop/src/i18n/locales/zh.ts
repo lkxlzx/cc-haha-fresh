@@ -2680,6 +2680,7 @@ export const zh: Record<TranslationKey, string> = {
 
   // Settings > About
   'settings.tab.about': '关于',
+  'settings.tab.developer': '开发者',
   'settings.about.version': '版本',
   'settings.about.changelog': '更新日志',
   'settings.about.repo': 'GitHub 仓库',

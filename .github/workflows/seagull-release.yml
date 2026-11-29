@@ -1,0 +1,85 @@
+name: Seagull Release (Windows NSIS)
+
+# 触发：推 tag seagull-v* 自动构建发 Release；也可手动 workflow_dispatch 构建并上传 artifact。
+on:
+  push:
+    tags: ['seagull-v*']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: '创建一个 GitHub Release 并上传安装包'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Node (for electron-builder / tsc)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust (native agent-desktop sidecar)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install root deps
+        run: bun install
+
+      - name: Install desktop deps
+        run: bun install
+        working-directory: desktop
+
+      - name: Install adapters deps (sidecar IM channels)
+        run: bun install
+        working-directory: adapters
+
+      - name: Install mobile deps (H5 export)
+        run: bun install --frozen-lockfile
+        working-directory: mobile
+
+      - name: Build Windows package (NSIS)
+        shell: powershell
+        env:
+          SKIP_INSTALL: '1'
+          SKIP_PACKAGE_SMOKE: '1'
+          HAHA_CARGO_ONLINE: '1'
+        run: powershell -ExecutionPolicy Bypass -File ./scripts/build-windows-x64.ps1
+        working-directory: desktop
+
+      - name: Locate installer
+        id: find
+        shell: powershell
+        run: |
+          $exe = Get-ChildItem -Path desktop/build-artifacts -Recurse -Filter "Claude-Code-Haha-*-Setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "installer not found" }
+          Write-Output "path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+          Write-Output "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: ${{ steps.find.outputs.path }}
+
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/seagull-v') || inputs.release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.find.outputs.path }}
+          generate_release_notes: true
+          draft: false
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('seagull-v{0}-ci', github.run_number) }}

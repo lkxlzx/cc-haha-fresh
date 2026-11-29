@@ -72,6 +72,10 @@ type SettingsStore = {
   nextPromptSuggestionsEnabled: boolean
   maxOutputTokensEscalationMode: 'auto' | 'enabled' | 'disabled'
   leanModeEnabled: boolean
+  // [ENHANCED] graded bypass (破甲): off | standard | aggressive | full
+  bypassCyberRisk: boolean
+  cyberRiskBypassText: string
+  developerModeEnabled: boolean
   includeCyberRiskInstruction: boolean
   agentTeamsEnabled: boolean
   maxConcurrentSubagents: number | null
@@ -125,6 +129,10 @@ type SettingsStore = {
   setNextPromptSuggestionsEnabled: (enabled: boolean) => Promise<void>
   setMaxOutputTokensEscalationMode: (mode: 'auto' | 'enabled' | 'disabled') => Promise<void>
   setLeanModeEnabled: (enabled: boolean) => Promise<void>
+  // [ENHANCED] graded bypass setters
+  setBypassCyberRisk: (enabled: boolean) => Promise<void>
+  setCyberRiskBypassText: (text: string) => Promise<void>
+  setDeveloperModeEnabled: (enabled: boolean) => Promise<void>
   setIncludeCyberRiskInstruction: (included: boolean) => Promise<void>
   setAgentTeamsEnabled: (enabled: boolean) => Promise<void>
   setMaxConcurrentSubagents: (value: number | null) => Promise<void>
@@ -247,6 +255,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   nextPromptSuggestionsEnabled: false,
   maxOutputTokensEscalationMode: 'auto',
   leanModeEnabled: false,
+  bypassCyberRisk: false,
+  cyberRiskBypassText: '',
+  developerModeEnabled: false,
   includeCyberRiskInstruction: true,
   agentTeamsEnabled: true,
   maxConcurrentSubagents: null,
@@ -366,6 +377,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         // Forward read migration: older settings leave the experiment disabled.
         leanModeEnabled: !leanModePendingAtStart && leanModePendingSaves === 0 && leanModeVersionAtStart === leanModeSaveVersion
           ? userSettings.leanModeEnabled === true : get().leanModeEnabled,
+        // [ENHANCED] 破甲 bypass switch + developer mode
+        bypassCyberRisk: userSettings.bypassCyberRisk === true,
+        cyberRiskBypassText:
+          typeof userSettings.cyberRiskBypassText === 'string' ? userSettings.cyberRiskBypassText : '',
+        developerModeEnabled: userSettings.developerModeEnabled === true,
         // Forward read migration: older settings keep built-in cyber-risk instructions enabled.
         includeCyberRiskInstruction: !cyberRiskPendingAtStart && cyberRiskPendingSaves === 0 && cyberRiskVersionAtStart === cyberRiskSaveVersion
           ? userSettings.includeCyberRiskInstruction !== false : get().includeCyberRiskInstruction,
@@ -537,6 +553,21 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     } finally {
       leanModePendingSaves -= 1
     }
+  },
+
+  setBypassCyberRisk: async (enabled) => {
+    await settingsApi.updateUser({ bypassCyberRisk: enabled })
+    set({ bypassCyberRisk: enabled })
+  },
+
+  setCyberRiskBypassText: async (text) => {
+    await settingsApi.updateUser({ cyberRiskBypassText: text })
+    set({ cyberRiskBypassText: text })
+  },
+
+  setDeveloperModeEnabled: async (enabled) => {
+    await settingsApi.updateUser({ developerModeEnabled: enabled })
+    set({ developerModeEnabled: enabled })
   },
 
   setIncludeCyberRiskInstruction: async (included) => {

@@ -46,6 +46,14 @@ export const settingsApi = {
     })
   },
 
+  getBypassMd() {
+    return api.get<{ content: string }>('/api/settings/bypass-md')
+  },
+
+  setBypassMd(content: string) {
+    return api.put<{ ok: true }>('/api/settings/bypass-md', { content })
+  },
+
   getPermissionMode() {
     return api.get<{ mode: PermissionMode }>('/api/permissions/mode')
   },

@@ -261,6 +261,7 @@ export type SettingsTab =
   | 'computerUse'
   | 'diagnostics'
   | 'about'
+  | 'developer'
 
 type ActiveView = 'code' | 'scheduled' | 'terminal' | 'history' | 'settings'
 

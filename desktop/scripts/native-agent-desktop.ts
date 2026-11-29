@@ -86,15 +86,23 @@ export async function buildNativeAgentDesktop({
     throw new Error('[native-agent-desktop] Vendored upstream commit does not match the build pin')
   }
   const targetRoot = path.join(sourceRoot, 'target')
+  // [ENHANCED] Allow online cargo (HAHA_CARGO_ONLINE=1) so a fresh checkout with
+  // an empty local registry can still fetch crates. Default behavior is the
+  // original fully-offline vendored build.
+  const cargoOnline = env.HAHA_CARGO_ONLINE === '1'
   const args = [
-    'cargo', '+stable', 'build', '--locked', '--offline',
+    'cargo', '+stable', 'build', '--locked',
+    ...(cargoOnline ? [] : ['--offline']),
     '--manifest-path', path.join(sourceRoot, 'Cargo.toml'),
     '--target-dir', targetRoot, '--target', targetTriple,
   ]
   if (profile === 'release') args.push('--release')
   for (const packageName of target.packages) args.push('-p', packageName)
   for (const binary of target.binaries) args.push('--bin', binary.replace(/\.exe$/, ''))
-  await run(args, { cwd: sourceRoot, env: { ...env, CARGO_NET_OFFLINE: 'true' } })
+  await run(args, {
+    cwd: sourceRoot,
+    env: cargoOnline ? env : { ...env, CARGO_NET_OFFLINE: 'true' },
+  })
 
   await mkdir(binariesDir, { recursive: true })
   const built = target.binaries.map(name => ({

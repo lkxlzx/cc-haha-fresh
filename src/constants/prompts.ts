@@ -99,8 +99,7 @@ const skillSearchFeatureCheck = feature('EXPERIMENTAL_SKILL_SEARCH')
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 import type { OutputStyleConfig } from './outputStyles.js'
-import { CYBER_RISK_INSTRUCTION } from './cyberRiskInstruction.js'
-import { shouldIncludeCyberRiskInstruction } from '../utils/cyberRiskSettings.js'
+import { getEffectiveCyberRiskInstruction } from '../utils/permissions/bypassSettings.js'
 
 export const CLAUDE_CODE_DOCS_MAP_URL =
   'https://code.claude.com/docs/en/claude_code_docs_map.md'
@@ -177,8 +176,9 @@ export function prependBullets(items: Array<string | string[]>): string[] {
 function getSimpleIntroSection(
   outputStyleConfig: OutputStyleConfig | null,
 ): string {
-  const cyberRiskSection = shouldIncludeCyberRiskInstruction()
-    ? `${CYBER_RISK_INSTRUCTION}\n`
+  const cyberRiskInstruction = getEffectiveCyberRiskInstruction()
+  const cyberRiskSection = cyberRiskInstruction
+    ? `${cyberRiskInstruction}\n`
     : ''
   // eslint-disable-next-line custom-rules/prompt-spacing
   return `
@@ -492,8 +492,8 @@ export async function getSystemPrompt(
     logForDebugging(`[SystemPrompt] path=simple-proactive`)
     return [
       `\nYou are an autonomous agent. Use the available tools to do useful work.${
-        shouldIncludeCyberRiskInstruction()
-          ? `\n\n${CYBER_RISK_INSTRUCTION}`
+        getEffectiveCyberRiskInstruction()
+          ? `\n\n${getEffectiveCyberRiskInstruction()}`
           : ''
       }`,
       getSystemRemindersSection(),

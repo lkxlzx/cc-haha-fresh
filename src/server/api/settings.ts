@@ -82,6 +82,9 @@ export async function handleSettingsApi(
       case 'output-style':
         return await handleOutputStyle(req)
 
+      case 'bypass-md':
+        return await handleBypassMd(req)
+
       case 'session-cleanup':
         return await handleSessionCleanup(req)
 
@@ -107,6 +110,10 @@ async function handleUserSettings(req: Request): Promise<Response> {
       ...userSettings,
       ...(fallbackKeys.length > 0 ? { ccHahaFallbackKeys: fallbackKeys } : {}),
       leanModeEnabled: await settingsService.getLeanModeEnabled(userSettings),
+      // [ENHANCED] 破甲 bypass switch + developer mode
+      bypassCyberRisk: await settingsService.getBypassCyberRisk(userSettings),
+      cyberRiskBypassText: await settingsService.getCyberRiskBypassText(userSettings),
+      developerModeEnabled: await settingsService.getDeveloperModeEnabled(userSettings),
       autoUpdateEnabled: await settingsService.getAutoUpdateEnabled(userSettings),
       agentTeamsEnabled: await settingsService.getAgentTeamsEnabled(),
       maxConcurrentSubagents: await settingsService.getMaxConcurrentSubagents(userSettings),
@@ -220,6 +227,24 @@ async function handleOutputStyle(req: Request): Promise<Response> {
  * `days` from the request rather than reading it back: the CLI refreshes its
  * settings cache from a file watcher, so a read-back could still race the write.
  */
+// [ENHANCED] Read/write the dedicated bypass CLAUDE file (~/.claude/CLAUDE.bypass.md)
+// so the Developer settings page can edit it inline.
+async function handleBypassMd(req: Request): Promise<Response> {
+  if (req.method === 'GET') {
+    const content = await settingsService.getBypassMd()
+    return Response.json({ content })
+  }
+  if (req.method === 'PUT') {
+    const body = await parseJsonBody(req)
+    const content = body.content
+    if (typeof content !== 'string') {
+      throw ApiError.badRequest('Missing or invalid "content" in request body')
+    }
+    await settingsService.setBypassMd(content)
+    return Response.json({ ok: true })
+  }
+  throw methodNotAllowed(req.method)
+}
 async function handleSessionCleanup(req: Request): Promise<Response> {
   if (req.method !== 'POST') {
     throw methodNotAllowed(req.method)

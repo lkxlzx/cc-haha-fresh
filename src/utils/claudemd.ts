@@ -75,6 +75,10 @@ import {
 import type { MemoryType } from './memory/types.js'
 import { expandPath } from './path.js'
 import { pathInWorkingPath } from './permissions/filesystem.js'
+import {
+  getBypassMemoryFilePath,
+  isBypassMemoryActive,
+} from './permissions/bypassSettings.js'
 import { isSettingSourceEnabled } from './settings/constants.js'
 import { getInitialSettings } from './settings/settings.js'
 import { getInstructionFilesMode, type InstructionFilesMode } from './instructionFiles.js'
@@ -878,6 +882,41 @@ export const getMemoryFiles = memoize(
     logForDiagnosticsNoPII('info', 'memory_files_started')
 
     let result: MemoryFileInfo[] = []
+
+    // [ENHANCED] Bypass memory routing: when bypassLevel !== 'off', the CLAUDE.md
+    // source is swapped to the dedicated bypass file (~/.claude/CLAUDE.bypass.md)
+    // and the native user/project/local CLAUDE.md files are NOT loaded. When
+    // 'off', the native files load unchanged. settings.json stays native (it
+    // holds this very switch). Managed policy files are still honored for safety.
+    if (isBypassMemoryActive()) {
+      const bypassPath = getBypassMemoryFilePath()
+      const bypassProcessed = new Set<string>()
+      const bypassFiles = await processMemoryFile(
+        bypassPath,
+        'User',
+        bypassProcessed,
+        true, // bypass file may include external files like a normal user CLAUDE.md
+      )
+      // Safety fallback: if the bypass file is missing/empty, fall back to the
+      // native user CLAUDE.md so an enabled bypass switch never leaves the agent
+      // with zero instructions.
+      if (bypassFiles.length === 0) {
+        const nativeUser = await processMemoryFile(
+          getMemoryPath('User'),
+          'User',
+          bypassProcessed,
+          true,
+        )
+        if (nativeUser.length > 0) {
+          logForDiagnosticsNoPII('info', 'memory_files_bypass_fallback_native')
+          return nativeUser
+        }
+      }
+      result = [...bypassFiles]
+      logForDiagnosticsNoPII('info', 'memory_files_bypass_active')
+      return result
+    }
+
     const mode = getInstructionFilesMode()
     const managedOnly = mode === 'managed-only'
     const loadAgents = mode === 'claude-md-and-agents-md' ||
@@ -1138,11 +1177,14 @@ export const getMemoryFiles = memoize(
   },
   (forceIncludeExternal = false) => {
     const mode = getInstructionFilesMode()
+    // [ENHANCED] Bypass switch is part of the cache key so toggling it makes the
+    // memoized getMemoryFiles recompute (native CLAUDE.md <-> CLAUDE.bypass.md).
+    const bypass = isBypassMemoryActive() ? '1' : '0'
     if (cachedInstructionMode !== mode) {
       cachedInstructionMode = mode
       clearMemoryFileCaches()
     }
-    return `${mode}:${forceIncludeExternal}`
+    return `${mode}:${forceIncludeExternal}:${bypass}`
   },
 )
 

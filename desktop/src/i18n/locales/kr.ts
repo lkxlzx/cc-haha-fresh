@@ -2685,6 +2685,7 @@ export const kr: Record<TranslationKey, string> = {
 
   // Settings > About
   'settings.tab.about': '정보',
+  'settings.tab.developer': '개발자',
   'settings.about.version': '버전',
   'settings.about.changelog': '릴리스 노트',
   'settings.about.repo': 'GitHub 저장소',

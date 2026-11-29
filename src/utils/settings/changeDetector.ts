@@ -436,6 +436,13 @@ function startMdmPoll(): void {
  */
 function fanOut(source: SettingSource): void {
   resetSettingsCache()
+  // [ENHANCED] Settings changes may flip bypassLevel, which swaps whether the
+  // CLAUDE.md source is the native files or the bypass file (getMemoryFiles is
+  // memoized). Invalidate the memory-file cache so the switch takes effect on
+  // the next turn without a restart. Lazy import avoids a module cycle.
+  void import('../claudemd.js')
+    .then(m => m.clearMemoryFileCaches())
+    .catch(() => {})
   settingsChanged.emit(source)
 }
 

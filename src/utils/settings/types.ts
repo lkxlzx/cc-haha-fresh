@@ -483,6 +483,34 @@ export const SettingsSchema = lazySchema(() =>
         .boolean()
         .optional()
         .describe('Show the Standard / Lean selector for new desktop chats. Default: false. Existing sessions keep their profile.'),
+      // [ENHANCED] 破甲 (bypass) switch — ONE boolean drives everything.
+      //   true  -> replace the CYBER_RISK safety instruction with the permissive
+      //            variant AND read CLAUDE.md from ~/.claude/CLAUDE.bypass.md
+      //   false -> native strict CYBER_RISK + native CLAUDE.md (default)
+      bypassCyberRisk: z
+        .boolean()
+        .optional()
+        .describe(
+          '破甲 switch. When true, replaces the native cyber-risk safety instruction with a ' +
+            'permissive variant and reads CLAUDE.md from ~/.claude/CLAUDE.bypass.md. Default: false.',
+        ),
+      // Optional custom text that replaces the cyber-risk instruction when the
+      // bypass switch is on. Empty = use the built-in permissive instruction.
+      cyberRiskBypassText: z
+        .string()
+        .max(20000)
+        .optional()
+        .describe(
+          'Custom replacement for the cyber-risk safety instruction used when bypassCyberRisk is true. ' +
+            'Leave empty to use the built-in permissive instruction. Max 20000 chars.',
+        ),
+      // [ENHANCED] Developer mode — unlocks the hidden Developer settings tab
+      // (activated by tapping the version number 8 times in About).
+      developerModeEnabled: z
+        .boolean()
+        .optional()
+        .describe('Unlock the hidden Developer settings tab. Default: false.'),
+
       agentTeamsEnabled: z
         .boolean()
         .optional()
