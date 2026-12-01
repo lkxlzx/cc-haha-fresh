@@ -111,6 +111,10 @@ type Props = {
   leadingChoices?: ModelProviderChoice[]
   /** List only saved API providers, leaving out account sign-ins. */
   savedProvidersOnly?: boolean
+  /** Include Antigravity ACP models alongside other providers when unlocked (e.g. Theme DIY Studio). */
+  includeAntigravity?: boolean
+  /** Allow switching freely between Antigravity ACP and standard CC-Haha providers. */
+  allowCrossEngineSwitch?: boolean
   disabled?: boolean
   compact?: boolean
   fluid?: boolean
@@ -435,6 +439,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   onEffortChange,
   leadingChoices,
   savedProvidersOnly = false,
+  includeAntigravity = false,
+  allowCrossEngineSwitch = false,
   disabled = false,
   compact = false,
   fluid = false,
@@ -456,6 +462,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     deepSeekAccountModels,
     officialCatalogs,
     antigravity,
+    antigravityEnabled,
     antigravityDiscovering,
     hasLoadedProviders,
     isLoading: providersLoading,
@@ -543,40 +550,37 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
     if (runtimeChoices !== undefined || savedProvidersOnly || !isRuntimeScoped) return
 
-    const targets: Array<{ providerId: string; loggedIn: boolean; activeHasLiveList: boolean }> = [
+    const targets: Array<{ providerId: string; loggedIn: boolean }> = [
       {
         providerId: CLAUDE_OFFICIAL_PROVIDER_ID,
         loggedIn: claudeOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === null && availableModels.length > 0,
       },
       {
         providerId: OPENAI_OFFICIAL_PROVIDER_ID,
         loggedIn: openAIOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === OPENAI_OFFICIAL_PROVIDER_ID && availableModels.length > 0,
       },
       {
         providerId: GROK_OFFICIAL_PROVIDER_ID,
         loggedIn: grokOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === GROK_OFFICIAL_PROVIDER_ID && availableModels.length > 0,
       },
       {
         providerId: DEEPSEEK_ACCOUNT_PROVIDER_ID,
         loggedIn: deepSeekOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === DEEPSEEK_ACCOUNT_PROVIDER_ID && availableModels.length > 0,
       },
     ]
 
+    // Startup `/api/models` is stale-while-revalidate and may have populated
+    // `availableModels` with the bundled fallback before the server's live
+    // catalog finished loading, so fetch the live catalog for the active
+    // official provider too until `officialCatalogs` has a verified listing.
     for (const target of targets) {
       if (!target.loggedIn) continue
       if (officialCatalogs[target.providerId]?.length) continue
-      if (target.activeHasLiveList) continue
       if (requestedOfficialCatalogsRef.current.has(target.providerId)) continue
       requestedOfficialCatalogsRef.current.add(target.providerId)
       void fetchOfficialCatalog(target.providerId).catch(() => {})
     }
   }, [
-    activeId,
-    availableModels.length,
     claudeOAuthStatus?.loggedIn,
     deepSeekOAuthStatus?.loggedIn,
     fetchOfficialCatalog,
@@ -674,7 +678,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   ].filter(Boolean).join(' · '), [t])
 
   const isAntigravityLocked = lockedProviderId === ANTIGRAVITY_ACP_PROVIDER_ID ||
-    (runtimeKey !== undefined && runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY && runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID)
+    (!includeAntigravity && !allowCrossEngineSwitch && runtimeKey !== undefined && runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY && runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID)
   // Side chats lock both provider and effort. Antigravity locks only the engine
   // so users can freely change Antigravity models and Thinking Level mid-session.
   const effortLocked = lockedProviderId !== undefined && !isAntigravityLocked
@@ -689,34 +693,48 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     [antigravity, antigravityDiscovering, t],
   )
 
+  const shouldIncludeAntigravity = Boolean(
+    includeAntigravity &&
+    runtimeChoices === undefined &&
+    !savedProvidersOnly &&
+    antigravity &&
+    antigravity.status !== 'not_installed' &&
+    antigravityEnabled,
+  )
+
   const providerChoices = useMemo(
     () => {
       if (isAntigravityLocked && runtimeChoices === undefined) {
         return [...(leadingChoices ?? []), antigravityChoice]
       }
-      return [...(leadingChoices ?? []), ...(runtimeChoices ?? buildProviderChoices(
-        savedProvidersOnly
-          ? providers.filter((provider) => (provider.runtimeKind ?? 'anthropic_compatible') === 'anthropic_compatible')
-          : providers,
-        activeId,
-        availableModels,
-        officialCatalogs,
-        t('settings.providers.officialName'),
-        t('settings.providers.openaiOfficialName'),
-        t('settings.providers.grokOfficialName'),
-        t('settings.providers.deepseekAccountName'),
-        deepSeekAccountModels,
-        roleLabels,
-        claudeOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        openAIOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        grokOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        deepSeekOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-        magpieCatalog,
-        describeMagpieModel,
-      ))]
+      return [
+        ...(leadingChoices ?? []),
+        ...(shouldIncludeAntigravity ? [antigravityChoice] : []),
+        ...(runtimeChoices ?? buildProviderChoices(
+          savedProvidersOnly
+            ? providers.filter((provider) => (provider.runtimeKind ?? 'anthropic_compatible') === 'anthropic_compatible')
+            : providers,
+          activeId,
+          availableModels,
+          officialCatalogs,
+          t('settings.providers.officialName'),
+          t('settings.providers.openaiOfficialName'),
+          t('settings.providers.grokOfficialName'),
+          t('settings.providers.deepseekAccountName'),
+          deepSeekAccountModels,
+          roleLabels,
+          claudeOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          openAIOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          grokOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          deepSeekOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+          magpieCatalog,
+          describeMagpieModel,
+        )),
+      ]
     },
     [
       isAntigravityLocked,
+      shouldIncludeAntigravity,
       antigravityChoice,
       magpieCatalog,
       describeMagpieModel,
@@ -897,7 +915,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const openSelector = useCallback(() => {
     if (disabled) return
     setEffortOpen(false)
-    if (isAntigravityLocked) {
+    if (isAntigravityLocked || shouldIncludeAntigravity) {
       const currentAntigravity = useProviderStore.getState().antigravity
       const needsDiscovery =
         !currentAntigravity ||
@@ -907,8 +925,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       if (needsDiscovery) {
         void discoverAntigravity().catch(() => {})
       }
-      setOpen(true)
-      return
+      if (isAntigravityLocked) {
+        setOpen(true)
+        return
+      }
     }
     // Magpie's catalog changes in Magpie; read it again (the server caches it briefly).
     if (useProviderStore.getState().providers.some(isMagpieProvider)) {
@@ -976,6 +996,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     fetchGrokOAuthStatus,
     fetchOpenAIOAuthStatus,
     isAntigravityLocked,
+    shouldIncludeAntigravity,
     isRuntimeScoped,
     navigateToProviderSettings,
     providerChoices.length,
@@ -1054,10 +1075,11 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     />
   )
 
-  const antigravityLoadingModels = isAntigravityLocked &&
+  const showAntigravityStatus = isAntigravityLocked || shouldIncludeAntigravity
+  const antigravityLoadingModels = showAntigravityStatus &&
     antigravityChoice.models.length === 0 &&
     (antigravityDiscovering || antigravity?.status === 'unchecked')
-  const antigravityNotice = isAntigravityLocked && !antigravityLoadingModels && antigravity && antigravity.status !== 'ready' && antigravity.status !== 'unchecked'
+  const antigravityNotice = showAntigravityStatus && !antigravityLoadingModels && antigravity && antigravity.status !== 'ready' && antigravity.status !== 'unchecked'
     ? t(`settings.providers.antigravity.status.${antigravity.status}`, { command: ANTIGRAVITY_ACP_LOGIN_COMMAND })
     : null
   const hasVisibleModels = isRuntimeScoped

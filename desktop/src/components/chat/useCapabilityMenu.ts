@@ -11,6 +11,7 @@ import { dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agen
 import { readRecentSkills } from '@/lib/recentSkills'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useMarketStore } from '@/stores/marketStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSkillStore } from '@/stores/skillStore'
 import { MARKET_TAB_ID, SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
@@ -60,7 +61,8 @@ export type CapabilityMenuComposerHandlers = {
 export type ComputerUseConsent = {
   open: boolean
   loading: boolean
-  platform: 'darwin' | 'win32'
+  platform: 'darwin' | 'win32' | 'linux'
+  remoteHostName?: string
   onClose(): void
   onConfirm(): Promise<void>
 }
@@ -183,6 +185,14 @@ export function useCapabilityMenu(options: {
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
   const browserUseConfig = useBrowserUseStore(state => state.config)
   const browserUseLoaded = useBrowserUseStore(state => state.loaded)
+  const activeMode = useServerConnectionStore(state => state.activeMode)
+  const serverCapabilities = useServerConnectionStore(state => state.capabilities)
+  const serverHostInfo = useServerConnectionStore(state => state.hostInfo)
+  const isRemoteMode = activeMode === 'remote'
+  const computerUseBlockedByRemote = isRemoteMode && (!serverCapabilities.computerUse || serverCapabilities.localOpenWith)
+  const remoteHostName = isRemoteMode
+    ? (serverHostInfo?.hostname || t('serverConnection.remoteHostFallback'))
+    : undefined
   const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
   const installingSkillIds = useMarketStore(state => state.installingIds)
   // Antigravity runs multi-agent swarms natively via `/swarm` without relying
@@ -250,25 +260,29 @@ export function useCapabilityMenu(options: {
         browserUseFetchInFlightRef.current = false
       })
     }
-    void (async () => {
-      try {
-        const status = await computerUseApi.getStatus()
-        const config = await computerUseApi.getAuthorizedApps()
-        if (active) {
-          setData(previous => ({
-            ...previous,
-            computerUse: { supported: status.supported, enabled: config.enabled, status },
-          }))
+    if (computerUseBlockedByRemote) {
+      setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
+    } else {
+      void (async () => {
+        try {
+          const status = await computerUseApi.getStatus()
+          const config = await computerUseApi.getAuthorizedApps()
+          if (active) {
+            setData(previous => ({
+              ...previous,
+              computerUse: { supported: status.supported, enabled: config.enabled, status },
+            }))
+          }
+        } catch {
+          if (active) {
+            setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
+          }
         }
-      } catch {
-        if (active) {
-          setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
-        }
-      }
-    })()
+      })()
+    }
 
     return () => { active = false }
-  }, [open, cwd, lean, antigravity])
+  }, [open, cwd, lean, antigravity, computerUseBlockedByRemote])
 
   const sections = useMemo(() => buildCapabilitySections({
     antigravity,
@@ -433,7 +447,13 @@ export function useCapabilityMenu(options: {
   const computerUseConsent: ComputerUseConsent = {
     open: consent.open,
     loading: consent.loading,
-    platform: data.computerUse?.status?.platform === 'win32' ? 'win32' : 'darwin',
+    platform:
+      data.computerUse?.status?.platform === 'win32'
+        ? 'win32'
+        : data.computerUse?.status?.platform === 'linux'
+          ? 'linux'
+          : 'darwin',
+    remoteHostName,
     onClose: () => setConsent({ open: false, loading: false }),
     onConfirm: async () => {
       setConsent({ open: true, loading: true })
@@ -446,7 +466,7 @@ export function useCapabilityMenu(options: {
       }
       setComputerUseEnabled(true)
       setConsent({ open: false, loading: false })
-      if (needsComputerUsePermissionCard(data.computerUse?.status)) {
+      if (!isRemoteMode && needsComputerUsePermissionCard(data.computerUse?.status)) {
         try {
           const result = await computerUseApi.openPermissionCard()
           if (!result.ok) throw new Error(result.reason ?? 'permission card failed')

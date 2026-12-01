@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
 import { appendFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +14,7 @@ import {
   getAntigravityDiscoveredCommands,
   getAntigravityStatus,
   openAntigravityAcp,
+  parseAntigravitySessionTitle,
   resetAntigravityStatusForTests,
   type AntigravityAcp,
 } from '../services/antigravityAcp.js'
@@ -23,6 +25,8 @@ import {
 } from '../services/antigravityConversation.js'
 import type { AntigravityBrowserUseBridge } from '../services/antigravityBrowserUseBridge.js'
 import type { AntigravityComputerUseBridge } from '../services/antigravityComputerUseBridge.js'
+import type { AntigravitySessionReferenceBridge } from '../services/antigravitySessionReferenceBridge.js'
+import { resolveSessionReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
 import { invalidateBrowserUseConfigCache, saveBrowserUseConfig } from '../../services/browserUse/config.js'
 import { handleProvidersApi } from '../api/providers.js'
 import { startServer } from '../index.js'
@@ -195,7 +199,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
             ...(mode === 'v1518' ? { close: {} } : {}),
             additionalDirectories: {},
           },
-          mcpCapabilities: { http: true },
+          mcpCapabilities: { http: mode !== 'no-http-mcp' },
           _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
         },
         authMethods: [{ id: 'oauth-personal' }],
@@ -249,6 +253,9 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       }
       sessionId = rpc.params.sessionId
       update(sessionId, 'available_commands_update', { availableCommands: initialCommands })
+      if (mode === 'resume-title') {
+        update(sessionId, 'session_info_update', { title: 'Resumed Native Title', updatedAt: new Date().toISOString() })
+      }
       reply(rpc.id, { configOptions: buildConfigOptions(), tier })
       break
     case 'session/set_config_option':
@@ -419,6 +426,25 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Config synced' } })
         update(sessionId, 'usage_update', { used: 3000, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[session-title]')) {
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Title sync reply' } })
+        update(sessionId, 'session_info_update', { title: null, updatedAt: new Date().toISOString() })
+        update(sessionId, 'session_info_update', { title: 'Antigravity 顶部标题同步', updatedAt: new Date().toISOString() })
+        update(sessionId, 'session_info_update', { title: 'Antigravity 顶部标题同步', updatedAt: new Date().toISOString() })
+        update(sessionId, 'usage_update', { used: 3000, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[post-turn-title]')) {
+        const delayedTitleSessionId = sessionId
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Fast reply' } })
+        update(sessionId, 'usage_update', { used: 3200, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 60, outputTokens: 15 } })
+        setTimeout(() => {
+          update(delayedTitleSessionId, 'session_info_update', { title: 'Post-Turn Generated Title', updatedAt: new Date().toISOString() })
+        }, 60)
         break
       }
       if (promptText.includes('[update-steps]')) {
@@ -1868,6 +1894,86 @@ describe('Antigravity ACP server core & integration', () => {
     expect(await readyAuthRes.json()).toMatchObject({ hasAuth: true, antigravityStatus: 'ready' })
   })
 
+  test('discoverAntigravity tolerates Windows temp-dir EBUSY cleanup errors and terminates Windows process trees via taskkill', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+
+    // 1. A locked temp directory (e.g. Windows EBUSY/EPERM) must not turn a
+    // completed discovery into an unhandled rejection / HTTP 500.
+    const leakedDirs: string[] = []
+    try {
+      const readyStatus = await discoverAntigravity({
+        removeDir: async (dir) => {
+          leakedDirs.push(dir)
+          throw Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${dir}'`), { code: 'EBUSY' })
+        },
+      })
+      expect(readyStatus.status).toBe('ready')
+      expect(readyStatus.version).toBe('1.5.17')
+      expect(readyStatus.models.length).toBe(2)
+      expect(leakedDirs).toHaveLength(1)
+
+      // Same resilience when discovery reports login_required while temp cleanup fails.
+      await writeFile(fake.modeFile, 'login', 'utf8')
+      const loginStatus = await discoverAntigravity({
+        removeDir: async (dir) => {
+          leakedDirs.push(dir)
+          throw Object.assign(new Error(`EPERM: operation not permitted, rmdir '${dir}'`), { code: 'EPERM' })
+        },
+      })
+      expect(loginStatus.status).toBe('login_required')
+      expect(leakedDirs).toHaveLength(2)
+    } finally {
+      for (const dir of leakedDirs) {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
+
+    // 2. On Windows, discovery stops the whole agy process tree with System32 taskkill
+    // before falling back to direct process termination.
+    await writeFile(fake.modeFile, 'ready', 'utf8')
+    const taskkillCalls: Array<{ cmd: string[]; options: unknown }> = []
+    const winStatus = await discoverAntigravity({
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      exitTimeoutMs: 120,
+      spawnTaskkill: (cmd, options) => {
+        taskkillCalls.push({ cmd, options })
+        const pid = Number(cmd[2])
+        if (Number.isInteger(pid) && pid > 0) {
+          try { process.kill(pid, 'SIGTERM') } catch { /* already exited */ }
+        }
+        return { exited: Promise.resolve(0) }
+      },
+    })
+    expect(winStatus.status).toBe('ready')
+    expect(taskkillCalls).toHaveLength(1)
+    expect(taskkillCalls[0]?.cmd[0]).toBe('C:\\Windows\\System32\\taskkill.exe')
+    expect(taskkillCalls[0]?.cmd[1]).toBe('/PID')
+    expect(Number(taskkillCalls[0]?.cmd[2])).toBeGreaterThan(0)
+    expect(taskkillCalls[0]?.cmd.slice(3)).toEqual(['/T', '/F'])
+    expect(taskkillCalls[0]?.options).toEqual({
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore',
+      windowsHide: true,
+    })
+
+    // 3. When taskkill fails on Windows, discovery falls back to direct kill and still resolves ready.
+    const fallbackCalls: string[][] = []
+    const fallbackStatus = await discoverAntigravity({
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      exitTimeoutMs: 120,
+      spawnTaskkill: (cmd) => {
+        fallbackCalls.push(cmd)
+        return { exited: Promise.resolve(128) }
+      },
+    })
+    expect(fallbackStatus.status).toBe('ready')
+    expect(fallbackCalls).toHaveLength(1)
+  })
+
   test('openAntigravityAcp rejects non-default mode when mode configOption is absent and bypassPermissions exit requires restart without set_config_option', async () => {
     const fake = await installFakeAgy(sandboxDir, 'no-mode-config')
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
@@ -2757,6 +2863,66 @@ describe('Antigravity ACP server core & integration', () => {
       { name: 'Messages', tokens: 25_000, color: '#7c3aed' },
       { name: 'Free space', tokens: 155_000, color: '#a1a1aa' },
     ])
+
+    // Case 4: Resumed Gemini 4 session before any new turn restores latest native step usage over 1M window
+    const geminiAppDataDir = join(sandboxDir, 'resumed-gemini4-appdata')
+    const geminiLogsDir = join(geminiAppDataDir, 'brain', 'native-gemini4-resumed', '.system_generated', 'logs')
+    await mkdir(geminiLogsDir, { recursive: true })
+    await writeFile(
+      join(geminiLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 2_848,
+          cache_read_tokens: 331_626,
+          output_tokens: 1_668,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const acpGeminiResumed = {
+      ...makeFakeAcp('native-gemini4-resumed', []),
+      modelId: 'gemini-4-neon',
+    }
+    const convGeminiResumed = new AntigravityConversation(
+      acpGeminiResumed as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { antigravityAppDataDir: geminiAppDataDir },
+    )
+    const snapBeforeTurn = convGeminiResumed.getContextUsageSnapshot() as {
+      totalTokens: number
+      maxTokens: number
+      percentage: number
+    }
+    expect(snapBeforeTurn.totalTokens).toBe(336_142)
+    expect(snapBeforeTurn.maxTokens).toBe(1_048_576)
+    expect(snapBeforeTurn.percentage).toBe(32)
+
+    // Case 5: Buffered initialContextUsage without explicit size falls back to model context window (not 200K)
+    const acpBuffered = {
+      ...makeFakeAcp('native-gemini4-buffered', []),
+      modelId: 'gemini-4-hydrogen',
+      initialContextUsage: { used: 228_741 },
+    }
+    const convBuffered = new AntigravityConversation(
+      acpBuffered as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { antigravityAppDataDir: join(sandboxDir, 'empty-appdata') },
+    )
+    const snapBuffered = convBuffered.getContextUsageSnapshot() as {
+      totalTokens: number
+      maxTokens: number
+      percentage: number
+    }
+    expect(snapBuffered.totalTokens).toBe(228_741)
+    expect(snapBuffered.maxTokens).toBe(1_048_576)
+    expect(snapBuffered.percentage).toBe(22)
   })
 
   test('supports mid-turn steering over WS, preserves transcript order, rejects blocked states without ending the turn, and accounts superseded-prompt usage', async () => {
@@ -5737,6 +5903,1028 @@ describe('Antigravity ACP server core & integration', () => {
     } finally {
       await conversationService.stopAllSessionsAndWait(2_000)
       server.stop(true)
+    }
+  }, 25_000)
+
+  test('materializes an isolated Git worktree for Antigravity ACP on first turn, broadcasts init cwd, and resumes in the same worktree without overwriting repository.worktree', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-worktree-repo-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+    const headSha = git('rev-parse', 'HEAD').stdout.toString().trim()
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    const openWs = async (sessionId: string) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+      return { ws, received }
+    }
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      // Deferred materialization: worktree does not exist yet before the first turn.
+      const preLaunchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(preLaunchInfo?.workDir).toBe(repoDir)
+      expect(preLaunchInfo?.repository?.worktree).toBe(true)
+      const plannedWorktreePath = preLaunchInfo!.repository!.worktreePath!
+      expect(existsSync(plannedWorktreePath)).toBe(false)
+
+      // First turn materializes the worktree and launches `agy acp` inside it.
+      const client = await openWs(sessionId)
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'Hello from worktree' }))
+      await waitUntil(() => client.received.some(m => m.type === 'message_complete'))
+
+      expect(existsSync(plannedWorktreePath)).toBe(true)
+      const initNotif = client.received.find(
+        m => m.type === 'system_notification' && m.subtype === 'init',
+      ) as { data?: { cwd?: string } } | undefined
+      expect(initNotif?.data?.cwd).toBe(plannedWorktreePath)
+
+      const wireAfterTurn1 = await fake.readWire()
+      const newCall = wireAfterTurn1.find(frame => frame.method === 'session/new')
+      expect((newCall?.params as { cwd?: string } | undefined)?.cwd).toBe(plannedWorktreePath)
+
+      const postTurn1Info = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(postTurn1Info?.workDir).toBe(plannedWorktreePath)
+      expect(postTurn1Info?.repository).toMatchObject({
+        repoRoot: repoDir,
+        branch: 'main',
+        worktree: true,
+        worktreePath: plannedWorktreePath,
+      })
+      expect(postTurn1Info?.worktreeSession).toMatchObject({
+        originalCwd: repoDir,
+        worktreePath: plannedWorktreePath,
+        originalBranch: 'main',
+        originalHeadCommit: headSha,
+        sessionId,
+      })
+
+      // Old placeholder in original repo projectDir must be removed; only worktree transcript survives.
+      const gitInfoRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/git-info`)
+      expect(gitInfoRes.status).toBe(200)
+      const gitInfo = await gitInfoRes.json() as {
+        branch: string | null
+        workDir: string
+        worktree: { enabled: boolean; path: string | null; sourceWorkDir: string | null } | null
+      }
+      expect(gitInfo.workDir).toBe(plannedWorktreePath)
+      expect(gitInfo.branch).toBe('main')
+      expect(gitInfo.worktree).toMatchObject({
+        enabled: true,
+        path: plannedWorktreePath,
+        sourceWorkDir: repoDir,
+      })
+
+      const listRes = await fetch(`${baseUrl}/api/sessions?includeEmpty=true`)
+      expect(listRes.status).toBe(200)
+      const listBody = await listRes.json() as { sessions: Array<{ id: string; projectRoot?: string; workDir?: string }> }
+      const listed = listBody.sessions.find(s => s.id === sessionId)
+      expect(listed?.workDir).toBe(plannedWorktreePath)
+      expect(listed?.projectRoot).toBe(repoDir)
+
+      // Stop the ACP process and send Turn 2 -> resumes in the same worktree without resetting repository.worktree.
+      await conversationService.stopSessionAndWait(sessionId, 2_000, { requireExit: true })
+      const completesBeforeTurn2 = client.received.filter(m => m.type === 'message_complete').length
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'Resume in same worktree' }))
+      await waitUntil(() => client.received.filter(m => m.type === 'message_complete').length > completesBeforeTurn2)
+
+      const wireAfterTurn2 = await fake.readWire()
+      const resumeCall = wireAfterTurn2.find(frame => frame.method === 'session/resume')
+      expect((resumeCall?.params as { cwd?: string } | undefined)?.cwd).toBe(plannedWorktreePath)
+
+      const postResumeInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(postResumeInfo?.workDir).toBe(plannedWorktreePath)
+      expect(postResumeInfo?.repository?.worktree).toBe(true)
+      expect(postResumeInfo?.worktreeSession?.worktreePath).toBe(plannedWorktreePath)
+
+      client.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('rolls back a newly created Antigravity worktree when ACP startup fails so retrying succeeds cleanly', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'rpc-login')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-wt-rollback-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    const openWs = async (sessionId: string) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+      return { ws, received }
+    }
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+      const planned = (await sessionService.getSessionLaunchInfo(sessionId))!.repository!
+
+      const client = await openWs(sessionId)
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'First try before login' }))
+      await waitUntil(() => client.received.some(m => m.type === 'error' && m.code === 'ANTIGRAVITY_LOGIN_REQUIRED'))
+
+      // Failed startup must roll back the worktree directory and temporary branch.
+      expect(existsSync(planned.worktreePath!)).toBe(false)
+      expect(git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim()).toBe('')
+      const afterFailInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(afterFailInfo?.workDir).toBe(repoDir)
+      expect(afterFailInfo?.repository?.worktree).toBe(true)
+
+      // After signing in, retrying the same session cleanly creates the worktree and completes.
+      await writeFile(fake.modeFile, 'v1518', 'utf8')
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'Retry after login' }))
+      await waitUntil(() => client.received.some(m => m.type === 'message_complete'))
+
+      expect(existsSync(planned.worktreePath!)).toBe(true)
+      const afterRetryInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(afterRetryInfo?.workDir).toBe(planned.worktreePath)
+      expect(afterRetryInfo?.worktreeSession?.worktreePath).toBe(planned.worktreePath)
+
+      client.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('allows set_runtime_config to switch an empty worktree session to Antigravity before first turn', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-wt-switch-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+
+      ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+      }))
+      await waitUntil(() => received.some(m => m.type === 'runtime_config_applied' && m.providerId === ANTIGRAVITY_PROVIDER_ID))
+      expect(received.filter(m => m.type === 'error')).toEqual([])
+
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Switched to Antigravity in worktree' }))
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(launchInfo?.runtimeProviderId).toBe(ANTIGRAVITY_PROVIDER_ID)
+      expect(launchInfo?.repository?.worktree).toBe(true)
+      expect(launchInfo?.workDir).toBe(launchInfo?.repository?.worktreePath)
+      expect(existsSync(launchInfo!.workDir)).toBe(true)
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('cleans up worktree, temporary branch, live process, and jsonl when a worktree session is deleted mid-startup', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'slow-new')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-wt-delete-race-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+      const planned = (await sessionService.getSessionLaunchInfo(sessionId))!.repository!
+
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Delete me while starting' }))
+      // Wait until the physical worktree has been created while session/new is still in flight.
+      await waitUntil(() => existsSync(planned.worktreePath!))
+
+      const delRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      })
+      expect(delRes.status).toBe(200)
+
+      // Once startup settles, no live session, worktree directory, branch, or session file may remain.
+      await waitUntil(() => !existsSync(planned.worktreePath!), 10_000)
+      expect(conversationService.hasSession(sessionId)).toBe(false)
+      expect(git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim()).toBe('')
+      expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('parseAntigravitySessionTitle cleans whitespace/markup, ignores empty/null, and bounds excessive length', () => {
+    expect(parseAntigravitySessionTitle(undefined)).toBeUndefined()
+    expect(parseAntigravitySessionTitle(null)).toBeUndefined()
+    expect(parseAntigravitySessionTitle('   \n\t  ')).toBeUndefined()
+    expect(parseAntigravitySessionTitle('<system-reminder>hidden</system-reminder>')).toBeUndefined()
+    expect(parseAntigravitySessionTitle('  Antigravity  顶部标题\n同步  ')).toBe('Antigravity 顶部标题 同步')
+    const longTitle = 'A'.repeat(160)
+    const parsedLong = parseAntigravitySessionTitle(longTitle)
+    expect(parsedLong?.length).toBe(120)
+    expect(parsedLong?.endsWith('\u2026')).toBe(true)
+  })
+
+  test('syncs ACP session_info_update titles (mid-turn, post-turn, and during session/resume) to WS/JSONL while preserving custom titles and deduplicating repeats', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-agy-title-sync')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+
+      // 1. Mid-turn session_info_update replaces the initial placeholder title, ignores null title, and deduplicates identical repeats.
+      ws.send(JSON.stringify({ type: 'user_message', content: '请帮我分析这个问题 [session-title]' }))
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+      await waitUntil(() =>
+        received.some(m => m.type === 'session_title_updated' && m.title === 'Antigravity 顶部标题同步'),
+      )
+
+      const titleEventsAfterTurn1 = received.filter(
+        (m): m is Extract<ServerMessage, { type: 'session_title_updated' }> => m.type === 'session_title_updated',
+      )
+      expect(titleEventsAfterTurn1.filter(e => e.title === 'Antigravity 顶部标题同步')).toHaveLength(1)
+
+      const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(launchInfo?.filePath).toBeTruthy()
+      const entriesAfterTurn1 = (await readFile(launchInfo!.filePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(entriesAfterTurn1.filter(e => e.type === 'ai-title' && e.aiTitle === 'Antigravity 顶部标题同步')).toHaveLength(1)
+
+      const listRes1 = await fetch(`${baseUrl}/api/sessions?limit=20`)
+      expect(listRes1.status).toBe(200)
+      const listData1 = await listRes1.json() as { sessions: Array<{ id: string; title: string }> }
+      expect(listData1.sessions.find(s => s.id === sessionId)?.title).toBe('Antigravity 顶部标题同步')
+
+      // 2. Post-turn async session_info_update (arriving after end_turn) still syncs and persists.
+      const prevCompleteCount = received.filter(m => m.type === 'message_complete').length
+      ws.send(JSON.stringify({ type: 'user_message', content: '继续跟进 [post-turn-title]' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteCount)
+      await waitUntil(() =>
+        received.some(m => m.type === 'session_title_updated' && m.title === 'Post-Turn Generated Title'),
+      )
+
+      const listRes2 = await fetch(`${baseUrl}/api/sessions?limit=20`)
+      const listData2 = await listRes2.json() as { sessions: Array<{ id: string; title: string }> }
+      expect(listData2.sessions.find(s => s.id === sessionId)?.title).toBe('Post-Turn Generated Title')
+
+      // 3. Initial session_info_update arriving during session/resume handshake updates when changed
+      //    and does NOT append a duplicate ai-title entry when the same title is already persisted.
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+      await writeFile(fake.modeFile, 'resume-title', 'utf8')
+      const prevCompleteBeforeResume = received.filter(m => m.type === 'message_complete').length
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Resume check' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteBeforeResume)
+      await waitUntil(() =>
+        received.some(m => m.type === 'session_title_updated' && m.title === 'Resumed Native Title'),
+      )
+
+      const entriesAfterResume1 = (await readFile(launchInfo!.filePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(entriesAfterResume1.filter(e => e.type === 'ai-title' && e.aiTitle === 'Resumed Native Title')).toHaveLength(1)
+
+      // Resuming again with the same native title must not append another ai-title entry.
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+      const prevCompleteBeforeResume2 = received.filter(m => m.type === 'message_complete').length
+      const prevResumeTitleCount = received.filter(
+        m => m.type === 'session_title_updated' && m.title === 'Resumed Native Title',
+      ).length
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Second resume check' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteBeforeResume2)
+      await new Promise(resolve => setTimeout(resolve, 60))
+      const entriesAfterResume2 = (await readFile(launchInfo!.filePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(entriesAfterResume2.filter(e => e.type === 'ai-title' && e.aiTitle === 'Resumed Native Title')).toHaveLength(1)
+      expect(
+        received.filter(m => m.type === 'session_title_updated' && m.title === 'Resumed Native Title'),
+      ).toHaveLength(prevResumeTitleCount)
+
+      // 4. User custom title (manual rename) must NEVER be overwritten by subsequent session_info_update.
+      const renameRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '用户自定义标题' }),
+      })
+      expect(renameRes.status).toBe(200)
+
+      await writeFile(fake.modeFile, 'ready', 'utf8')
+      const prevCompleteAfterRename = received.filter(m => m.type === 'message_complete').length
+      const titleCountBeforeRenameTurn = received.filter(m => m.type === 'session_title_updated').length
+      ws.send(JSON.stringify({ type: 'user_message', content: '不要覆盖我的自定义标题 [session-title]' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteAfterRename)
+      await new Promise(resolve => setTimeout(resolve, 80))
+
+      expect(received.filter(m => m.type === 'session_title_updated')).toHaveLength(titleCountBeforeRenameTurn)
+      const listResFinal = await fetch(`${baseUrl}/api/sessions?limit=20`)
+      const listDataFinal = await listResFinal.json() as { sessions: Array<{ id: string; title: string }> }
+      expect(listDataFinal.sessions.find(s => s.id === sessionId)?.title).toBe('用户自定义标题')
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('auto-approves Session Reference MCP tools, normalizes ReadSession/ListSessions, tracks tokens, and supports steer with session references', async () => {
+    const emitted: Array<Record<string, unknown>> = []
+    const replies: Array<{ id: number | string; result?: Record<string, unknown>; errorCode?: number }> = []
+    const sentPrompts: Array<Array<Record<string, unknown>>> = []
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    const promptResolvers: Array<(result: Record<string, unknown>) => void> = []
+
+    let abortCount = 0
+    let resetCount = 0
+    const mockSessionRefBridge: AntigravitySessionReferenceBridge = {
+      serverName: 'cc-haha-session-reference',
+      url: 'http://127.0.0.1:24567/mcp',
+      token: 'tok-sr',
+      mcpServerConfig: { type: 'http', name: 'cc-haha-session-reference', url: 'http://127.0.0.1:24567/mcp' },
+      systemPromptAppend: 's'.repeat(700),
+      isEnabled: () => true,
+      abortCurrentTurn: () => { abortCount++ },
+      resetTurnAbort: () => { resetCount++ },
+      close: async () => {},
+    }
+
+    const unitAcp = {
+      sessionId: 'native-sr-unit',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: true,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: (blocks: Array<Record<string, unknown>>) => {
+        sentPrompts.push(blocks)
+        return new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) })
+      },
+      reply: (id: number | string, result?: Record<string, unknown>, errorCode?: number) => {
+        replies.push({ id, result, errorCode })
+        return true
+      },
+      cancel: () => {
+        const resolve = promptResolvers.pop()
+        if (resolve) setTimeout(() => resolve({ stopReason: 'cancelled' }), 5)
+        return true
+      },
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      unitAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      msg => emitted.push(msg),
+      async () => {},
+      { sessionReferenceBridge: mockSessionRefBridge },
+    )
+
+    const refPrompt = await resolveSessionReferenceContext(
+      'Compare with @PrevSession',
+      [{ sessionId: 'prev-claude-1' }],
+      async () => true,
+    )
+    expect(conv.send([{ type: 'text', text: refPrompt }], 'u-sr-1')).toBe(true)
+    expect(resetCount).toBe(1)
+    await waitUntil(() => promptResolvers.length === 1)
+
+    // Wire prompt keeps <session_references> with Call ReadSession when HTTP MCP is active
+    expect(sentPrompts[0]?.[0]?.text).toContain('Call ReadSession once')
+    expect(sentPrompts[0]?.[0]?.text).toContain('[{"sessionId":"prev-claude-1"}]')
+
+    // Auto-approve ReadSession and normalize tool_use name
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-sr-unit',
+      toolCall: {
+        toolCallId: 'sr-call-1',
+        name: 'mcp_cc-haha-session-reference_ReadSession',
+        title: 'ReadSession',
+        rawInput: { sessionId: 'prev-claude-1' },
+        status: 'in_progress',
+      },
+      options: [
+        { optionId: 'allow-sr', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'deny-sr', name: 'Reject once', kind: 'reject_once' },
+      ],
+    }, 'perm-sr-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-sr-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow-sr' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+
+    const readToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'sr-call-1')
+    })
+    expect(readToolUse).toBeDefined()
+    expect(((readToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!.name).toBe('ReadSession')
+
+    // ListSessions tool call also normalizes to canonical ListSessions
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'sr-call-2',
+        name: 'mcp_cc-haha-session-reference_ListSessions',
+        title: 'ListSessions',
+        rawInput: { query: 'auth' },
+        status: 'in_progress',
+      },
+    })
+    const listToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'sr-call-2')
+    })
+    expect(listToolUse).toBeDefined()
+    expect(((listToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!.name).toBe('ListSessions')
+
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'sr-call-1', status: 'completed', rawOutput: { output: '{"messages":[]}' } },
+    })
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'sr-call-2', status: 'completed', rawOutput: { output: '{"sessions":[]}' } },
+    })
+
+    // Mid-turn steer with session references keeps envelope and resets bridge abort
+    const steerRefPrompt = await resolveSessionReferenceContext(
+      'Also check @OtherSession',
+      [{ sessionId: 'other-agy-2' }],
+      async () => true,
+    )
+    expect(conv.steer([{ type: 'text', text: steerRefPrompt }], 'u-sr-steer')).toBe(true)
+    expect(resetCount).toBe(2)
+    await waitUntil(() => promptResolvers.length === 2)
+    expect(sentPrompts[1]?.[0]?.text).toContain('[{"sessionId":"other-agy-2"}]')
+    expect(sentPrompts[1]?.[0]?.text).toContain('Call ReadSession once')
+
+    // Settle superseded first prompt and finish steer turn with usage_update
+    promptResolvers[0]!({ stopReason: 'end_turn' })
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: { sessionUpdate: 'usage_update', used: 20_000, size: 200_000 },
+    })
+    promptResolvers[1]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    const snapshot = conv.getContextUsageSnapshot() as { categories: Array<{ name: string; tokens: number }> }
+    expect(snapshot.categories.some(c => c.name === 'MCP tools (Session Reference)' && c.tokens > 0)).toBe(true)
+
+    // Cancel aborts bridge
+    expect(conv.send([{ type: 'text', text: 'turn 2' }], 'u-sr-2')).toBe(true)
+    await waitUntil(() => conv.isResponding)
+    expect(conv.cancel()).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(abortCount).toBe(1)
+  })
+
+  test('degrades safely to inline read-only session context when supportsHttpMcp is false without sending Call ReadSession', async () => {
+    const persisted: Array<Record<string, unknown>> = []
+    const sentPrompts: Array<Array<Record<string, unknown>>> = []
+    const resolvedFallbackIds: string[][] = []
+    const promptResolvers: Array<(result: Record<string, unknown>) => void> = []
+
+    const legacyAcp = {
+      sessionId: 'native-sr-legacy',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: false,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(_fn: unknown) {},
+      prompt: (blocks: Array<Record<string, unknown>>) => {
+        sentPrompts.push(blocks)
+        return new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) })
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      legacyAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async (entries) => { persisted.push(...entries) },
+      {
+        sessionReferenceBridge: null,
+        resolveInlineSessionReferences: async (sessionIds) => {
+          resolvedFallbackIds.push(sessionIds)
+          return `<referenced_sessions_context>\nSnapshot for ${sessionIds.join(',')}\n</referenced_sessions_context>`
+        },
+      },
+    )
+
+    const refPrompt = await resolveSessionReferenceContext(
+      'Continue from @LegacyRef',
+      [{ sessionId: 'legacy-claude-1' }],
+      async () => true,
+    )
+    expect(conv.send([{ type: 'text', text: refPrompt }], 'u-legacy-1')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 1)
+
+    const wireText = String(sentPrompts[0]?.[0]?.text ?? '')
+    expect(wireText).toContain('Continue from @LegacyRef')
+    expect(wireText).toContain('<referenced_sessions_context>')
+    expect(wireText).toContain('Snapshot for legacy-claude-1')
+    expect(wireText).not.toContain('Call ReadSession')
+    expect(resolvedFallbackIds).toEqual([['legacy-claude-1']])
+
+    // Mid-turn steer also degrades cleanly without Call ReadSession
+    const steerPrompt = await resolveSessionReferenceContext(
+      'Also compare @SteerRef',
+      [{ sessionId: 'legacy-agy-2' }],
+      async () => true,
+    )
+    expect(conv.steer([{ type: 'text', text: steerPrompt }], 'u-legacy-steer')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 2)
+    const steerWireText = String(sentPrompts[1]?.[0]?.text ?? '')
+    expect(steerWireText).toContain('Snapshot for legacy-agy-2')
+    expect(steerWireText).not.toContain('Call ReadSession')
+
+    promptResolvers[0]!({ stopReason: 'end_turn' })
+    promptResolvers[1]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    // Persisted user entries retain canonical <session_references> so chips & edit-resend keep working
+    const persistedUserTexts = persisted
+      .filter(entry => entry.type === 'user')
+      .map(entry => ((entry.message as { content: Array<{ text: string }> }).content)[0]!.text)
+    expect(splitSessionReferenceContext(persistedUserTexts[0]!)).toEqual({
+      content: 'Continue from @LegacyRef',
+      sessionReferences: [{ sessionId: 'legacy-claude-1' }],
+    })
+    expect(splitSessionReferenceContext(persistedUserTexts[1]!)).toEqual({
+      content: 'Also compare @SteerRef',
+      sessionReferences: [{ sessionId: 'legacy-agy-2' }],
+    })
+  })
+
+  test('legacy fallback rewrites session references alongside image attachments, handles empty trimmed text, aborts on cancel, and updates firstTurnUserChars', async () => {
+    const sentPrompts: Array<Array<Record<string, unknown>>> = []
+    const promptResolvers: Array<(result: Record<string, unknown>) => void> = []
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let closedBySigkill = false
+
+    const legacyAcp = {
+      sessionId: 'native-sr-legacy-img',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: false,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: (blocks: Array<Record<string, unknown>>) => {
+        sentPrompts.push(blocks)
+        return new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) })
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => { closedBySigkill = true },
+    }
+
+    let capturedAbortSignal: AbortSignal | undefined
+    let resolveSlowFallback: ((value: string) => void) | undefined
+    let mode: 'normal' | 'slow' = 'normal'
+
+    const conv = new AntigravityConversation(
+      legacyAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      {
+        sessionReferenceBridge: null,
+        resolveInlineSessionReferences: async (sessionIds, signal) => {
+          capturedAbortSignal = signal
+          if (mode === 'slow') {
+            return await new Promise<string>((resolve, reject) => {
+              resolveSlowFallback = resolve
+              signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            })
+          }
+          return `<referenced_sessions_context>\n${'S'.repeat(3_500)}:${sessionIds.join(',')}\n</referenced_sessions_context>`
+        },
+      },
+    )
+
+    // 1. Image attachment + trailing image metadata text block: must rewrite block[0], NOT stop at block[2]
+    const refText = await resolveSessionReferenceContext(
+      'Explain this screenshot with @LegacyRef',
+      [{ sessionId: 'img-ref-1' }],
+      async () => true,
+    )
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    expect(conv.send([
+      { type: 'text', text: refText },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngBase64 } },
+      { type: 'text', text: '[Image source: /tmp/upload.png]' },
+    ], 'u-img-1')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 1)
+
+    expect(sentPrompts[0]).toHaveLength(3)
+    expect(String(sentPrompts[0]![0]!.text)).toContain('<referenced_sessions_context>')
+    expect(String(sentPrompts[0]![0]!.text)).toContain('img-ref-1')
+    expect(String(sentPrompts[0]![0]!.text)).not.toContain('Call ReadSession')
+    expect(sentPrompts[0]![1]).toEqual({ type: 'image', data: pngBase64, mimeType: 'image/png' })
+    expect(sentPrompts[0]![2]).toEqual({ type: 'text', text: '[Image source: /tmp/upload.png]' })
+
+    // Verify firstTurnUserChars reflected the expanded ~3500+ char inline context (so Messages gets ~1000+ tokens, not System & tools)
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-legacy-img',
+      update: { sessionUpdate: 'usage_update', used: 20_000, size: 200_000 },
+    })
+    promptResolvers[0]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+    const usageSnap = conv.getContextUsageSnapshot() as { categories: Array<{ name: string; tokens: number }> }
+    const messagesTokens = usageSnap.categories.find(c => c.name === 'Messages')?.tokens ?? 0
+    expect(messagesTokens).toBeGreaterThanOrEqual(1_000)
+
+    // 2. Empty trimmed text with leading <session_references> also rewrites cleanly
+    const emptyTextRef = (await resolveSessionReferenceContext('', [{ sessionId: 'empty-ref-1' }], async () => true)).trim()
+    expect(conv.send([{ type: 'text', text: emptyTextRef }], 'u-empty-ref')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 2)
+    expect(String(sentPrompts[1]![0]!.text)).toContain('empty-ref-1')
+    expect(String(sentPrompts[1]![0]!.text)).not.toContain('Call ReadSession')
+    promptResolvers[1]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    // 3. Cancel aborts in-flight inline fallback read via AbortSignal and settles cleanly without SIGKILL
+    mode = 'slow'
+    expect(conv.send([{ type: 'text', text: refText }], 'u-abort-ref')).toBe(true)
+    await waitUntil(() => Boolean(resolveSlowFallback))
+    expect(capturedAbortSignal?.aborted).toBe(false)
+    expect(conv.cancel()).toBe(true)
+    expect(capturedAbortSignal?.aborted).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(closedBySigkill).toBe(false)
+    expect(sentPrompts).toHaveLength(2)
+  })
+
+  test('injects cc-haha-session-reference MCP on session/new and session/resume, reads cross-provider sessions over HTTP MCP, and falls back when CLI lacks HTTP MCP', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-sr-e2e')
+    await mkdir(workDir, { recursive: true })
+
+    // Create a historical Claude Code session and a historical Antigravity session
+    const claudeRef = await sessionService.createSession(workDir, 'Prior Claude Session')
+    const claudeFile = (await sessionService.getSessionLaunchInfo(claudeRef.sessionId))!.filePath
+    await appendFile(
+      claudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'c-u1',
+          timestamp: '2026-11-29T00:00:00.000Z',
+          message: { role: 'user', content: 'What port does the metrics server use?' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'c-a1',
+          timestamp: '2026-11-29T00:00:01.000Z',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Metrics server listens on port 9182.' }] },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const agyRef = await sessionService.createSession(workDir, 'Prior AGY Session', {
+      providerId: ANTIGRAVITY_PROVIDER_ID,
+      modelId: ANTIGRAVITY_DEFAULT_MODEL,
+    })
+    await sessionService.appendSessionMetadata(agyRef.sessionId, {
+      workDir,
+      nativeSessionId: 'native-ref-agy-1',
+      runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+      runtimeModelId: ANTIGRAVITY_DEFAULT_MODEL,
+    })
+    await sessionService.appendAntigravityMessages(agyRef.sessionId, 'native-ref-agy-1', [
+      {
+        type: 'user',
+        uuid: 'a-u1',
+        timestamp: '2026-11-29T00:01:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Which cache driver did we pick?' }] },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-a1',
+        timestamp: '2026-11-29T00:01:01.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'We picked Valkey with LRU eviction.' }] },
+      },
+    ], () => true)
+
+    const mainSession = await sessionService.createSession(workDir, 'Main AGY Session', {
+      providerId: ANTIGRAVITY_PROVIDER_ID,
+      modelId: ANTIGRAVITY_DEFAULT_MODEL,
+    })
+
+    try {
+      // 1. session/new injects cc-haha-session-reference HTTP MCP + systemPromptAppend
+      await conversationService.startSession(mainSession.sessionId, workDir, '', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+
+      const wireNew = await fake.readWire()
+      const newReq = wireNew.find(w => w.method === 'session/new')
+      expect(newReq).toBeDefined()
+      const newServers = (newReq!.params?.mcpServers ?? []) as Array<{
+        type: string
+        name: string
+        url: string
+        headers?: Array<{ name: string; value: string }>
+      }>
+      const srServer = newServers.find(s => s.name === 'cc-haha-session-reference' && s.type === 'http')
+      expect(srServer).toBeDefined()
+      const newMeta = newReq!.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined
+      expect(newMeta?.antigravity?.systemPrompt?.append).toContain('cc-haha Session Reference MCP')
+
+      // Exercise the live loopback HTTP MCP bridge directly to read BOTH Claude Code and Antigravity sessions
+      const authHeader = srServer!.headers?.find(h => h.name === 'Authorization')?.value ?? ''
+      const initRes = await fetch(srServer!.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: authHeader,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } },
+        }),
+      })
+      expect(initRes.status).toBe(200)
+      const mcpSessionId = initRes.headers.get('mcp-session-id')!
+
+      const callRead = async (id: number, targetSessionId: string) => {
+        const res = await fetch(srServer!.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: authHeader,
+            'mcp-session-id': mcpSessionId,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name: 'ReadSession', arguments: { sessionId: targetSessionId } },
+          }),
+        })
+        const json = await res.json() as { result: { content: Array<{ text: string }> } }
+        return json.result.content[0]!.text
+      }
+
+      expect(await callRead(2, claudeRef.sessionId)).toContain('Metrics server listens on port 9182.')
+      expect(await callRead(3, agyRef.sessionId)).toContain('We picked Valkey with LRU eviction.')
+
+      // 2. Restart -> session/resume also injects cc-haha-session-reference MCP + systemPromptAppend
+      await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })
+      // Old bridge port must be closed after stop
+      await expect(fetch(srServer!.url)).rejects.toThrow()
+
+      await conversationService.startSession(mainSession.sessionId, workDir, '', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+      const wireResume = await fake.readWire()
+      const resumeReq = wireResume.find(w => w.method === 'session/resume')
+      expect(resumeReq).toBeDefined()
+      const resumeServers = (resumeReq!.params?.mcpServers ?? []) as Array<{ name: string; type: string }>
+      expect(resumeServers.some(s => s.name === 'cc-haha-session-reference' && s.type === 'http')).toBe(true)
+      const resumeMeta = resumeReq!.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined
+      expect(resumeMeta?.antigravity?.systemPrompt?.append).toContain('cc-haha Session Reference MCP')
+      await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })
+
+      // 3. Legacy CLI without HTTP MCP: filters out HTTP MCP & httpMcpSystemPromptAppend, closes unused bridges,
+      //    does not loop needsAntigravityCapabilityRestart, and rewrites prompt to inline snapshot
+      invalidateBrowserUseConfigCache()
+      saveBrowserUseConfig({ enabled: true, preferredTarget: 'workspace' })
+      const legacyDir = join(sandboxDir, 'legacy-bin-root')
+      await mkdir(legacyDir, { recursive: true })
+      const legacyFake = await installFakeAgy(legacyDir, 'no-http-mcp')
+      process.env.PATH = `${legacyFake.binDir}:/usr/bin:/bin`
+      resetAntigravityStatusForTests()
+
+      const legacySession = await sessionService.createSession(workDir, 'Legacy AGY Session', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+      await conversationService.startSession(legacySession.sessionId, workDir, '', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+      expect(conversationService.needsAntigravityCapabilityRestart(legacySession.sessionId)).toBe(false)
+
+      const legacyWireInit = await legacyFake.readWire()
+      const legacyNew = legacyWireInit.find(w => w.method === 'session/new')
+      expect(legacyNew).toBeDefined()
+      expect((legacyNew!.params?.mcpServers as unknown[]) ?? []).toEqual([])
+      const legacyMeta = legacyNew!.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined
+      expect(legacyMeta?.antigravity?.systemPrompt?.append ?? '').not.toContain('cc-haha Session Reference MCP')
+      expect(legacyMeta?.antigravity?.systemPrompt?.append ?? '').not.toContain('cc-haha Browser Use MCP')
+
+      const promptWithRef = await resolveSessionReferenceContext(
+        'Check @PriorClaude',
+        [{ sessionId: claudeRef.sessionId }],
+        async id => Boolean(await sessionService.getSessionSummary(id)),
+      )
+      expect(await conversationService.sendMessage(legacySession.sessionId, promptWithRef)).toBe(true)
+      await waitUntil(async () => (await legacyFake.readWire()).some(w => w.method === 'session/prompt'))
+
+      const legacyPromptReq = (await legacyFake.readWire()).find(w => w.method === 'session/prompt')
+      const legacyPromptBlocks = (legacyPromptReq!.params?.prompt ?? []) as Array<{ type: string; text?: string }>
+      const legacyWireText = legacyPromptBlocks.map(b => b.text ?? '').join('\n')
+      expect(legacyWireText).toContain('Metrics server listens on port 9182.')
+      expect(legacyWireText).toContain('<referenced_sessions_context>')
+      expect(legacyWireText).not.toContain('Call ReadSession')
+
+      await conversationService.stopSessionAndWait(legacySession.sessionId, undefined, { requireExit: true })
+    } finally {
+      saveBrowserUseConfig({ enabled: false })
+      invalidateBrowserUseConfigCache()
+      await conversationService.stopAllSessionsAndWait(2_000)
     }
   }, 25_000)
 })

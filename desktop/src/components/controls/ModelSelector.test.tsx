@@ -2283,6 +2283,7 @@ describe('controlled runtime pickers outside the composer', () => {
       expect(dropdown.getByRole('button', { name: /GPT-6\.2 Sol/ })).toBeInTheDocument()
       expect(dropdown.getByRole('button', { name: /Grok 5 Live/ })).toBeInTheDocument()
     })
+    expect(catalogSpy).toHaveBeenCalledWith('claude-official')
     expect(catalogSpy).toHaveBeenCalledWith('openai-official')
     expect(catalogSpy).toHaveBeenCalledWith('grok-official')
 
@@ -2294,7 +2295,7 @@ describe('controlled runtime pickers outside the composer', () => {
 
     // Reopening reuses the cached catalogs without refetching.
     await clickByRole(/GPT-6\.2 Sol/)
-    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(catalogSpy).toHaveBeenCalledTimes(3)
   })
 
   it('loads Claude Official and DeepSeek Account live catalogs when ChatGPT Official is the default provider (#2054)', async () => {
@@ -2355,12 +2356,181 @@ describe('controlled runtime pickers outside the composer', () => {
     })
     expect(catalogSpy).toHaveBeenCalledWith('claude-official')
     expect(catalogSpy).toHaveBeenCalledWith('deepseek-account')
-    expect(catalogSpy).not.toHaveBeenCalledWith('openai-official')
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
 
     fireEvent.click(dropdown.getByRole('button', { name: /Opus 5\.5/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: null,
       modelId: 'claude-opus-5-5',
     }))
+  })
+
+  it('fetches the live catalog for ChatGPT Official even when it is the default provider whose startup list had only bundled fallback', async () => {
+    const startupFallbackModels: ModelInfo[] = [
+      { id: 'gpt-6-astra', name: 'GPT-6 Astra', description: 'Bundled Astra', context: '258400' },
+      { id: 'gpt-6-sol', name: 'GPT-6-Sol', description: 'Bundled Sol', context: '258400' },
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', description: 'Bundled 6.1 Sol', context: '258400' },
+    ]
+    const liveOpenAIModels: ModelInfo[] = [
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: 'Live Astra', context: '258400' },
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Live Sol', context: '475000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog').mockImplementation(async (providerId) => {
+      if (providerId === 'openai-official') return { models: liveOpenAIModels }
+      return { models: [] }
+    })
+
+    useHahaOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: startupFallbackModels,
+      currentModel: startupFallbackModels[1],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    await clickByRole(/GPT-6-Sol/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
+  })
+
+  it('does not freeze a fallback catalog in providerStore and retries on the next open', async () => {
+    const fallbackModels: ModelInfo[] = [
+      { id: 'gpt-6-sol', name: 'GPT-6-Sol', description: 'Bundled Sol', context: '258400' },
+    ]
+    const liveModels: ModelInfo[] = [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Live Sol', context: '475000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog')
+      .mockResolvedValueOnce({ models: fallbackModels, fallback: true })
+      .mockResolvedValueOnce({ models: liveModels })
+
+    useHahaOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: fallbackModels,
+      currentModel: fallbackModels[0],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    // First open receives a fallback response (e.g. transient upstream failure).
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    await waitFor(() => expect(catalogSpy).toHaveBeenCalledTimes(1))
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toBeUndefined()
+
+    // Close and reopen once upstream recovers: retries and caches the live catalog.
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toEqual(liveModels)
+  })
+
+  it('includes Antigravity alongside other providers when includeAntigravity is enabled without locking out switching back', async () => {
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: [
+        { id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Main', context: '128k' },
+      ],
+      currentModel: { id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Main', context: '128k' },
+      activeProviderName: 'DeepSeek',
+    })
+    useProviderStore.setState({
+      providers: [
+        {
+          id: 'deepseek-1',
+          name: 'DeepSeek',
+          presetId: 'deepseek',
+          baseUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test',
+          apiFormat: 'anthropic',
+          models: { main: 'deepseek-chat', haiku: 'deepseek-chat', sonnet: 'deepseek-chat', opus: 'deepseek-chat' },
+        },
+      ],
+      activeId: 'deepseek-1',
+      hasLoadedProviders: true,
+      isLoading: false,
+      antigravityEnabled: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('side-theme-1', {
+      providerId: 'deepseek-1',
+      modelId: 'deepseek-chat',
+    })
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="side-theme-1"
+        includeAntigravity
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    await clickByRole(/deepseek-chat/i)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+
+    // Select Antigravity model
+    fireEvent.click(dropdown.getByRole('button', { name: /Gemini 4 Neon/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+    }))
+
+    // Reopen while still unlocked: DeepSeek remains selectable so user can switch back before sending
+    await clickByRole(/Gemini 4 Neon/)
+    const reopened = within(screen.getByTestId('model-selector-dropdown'))
+    expect(reopened.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+    expect(reopened.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
   })
 })

@@ -9,12 +9,18 @@ import {
 import {
   acpModeToCcHahaPermissionMode,
   acpObject,
+  ANTIGRAVITY_DEFAULT_MODEL,
   AntigravityError,
   configOption,
+  parseAntigravitySessionTitle,
   parseAvailableCommands,
   type AntigravityAcp,
   type AntigravitySlashCommand,
 } from './antigravityAcp.js'
+import {
+  getContextWindowForModel,
+  MODEL_CONTEXT_WINDOW_DEFAULT,
+} from '../../utils/context.js'
 import {
   estimateAntigravityBrowserUseTokens,
   isAntigravityBrowserUseToolName,
@@ -26,9 +32,24 @@ import {
   isAntigravityComputerUseToolName,
   type AntigravityComputerUseBridge,
 } from './antigravityComputerUseBridge.js'
-import { AntigravityTurnFileTracker } from './antigravityFileSnapshot.js'
 import {
+  estimateAntigravitySessionReferenceTokens,
+  isAntigravitySessionReferenceToolName,
+  resolveAntigravitySessionReferenceToolName,
+  type AntigravitySessionReferenceBridge,
+} from './antigravitySessionReferenceBridge.js'
+import {
+  estimateAntigravityThemeDiyTokens,
+  isAntigravityThemeDiyToolName,
+  resolveAntigravityThemeDiyToolName,
+  type AntigravityThemeDiyBridge,
+} from './antigravityThemeDiyBridge.js'
+import { AntigravityTurnFileTracker } from './antigravityFileSnapshot.js'
+import { splitSessionReferenceContext } from './sessionReferenceContext.js'
+import {
+  antigravityFullTranscriptPath,
   antigravityTranscriptPath,
+  parseAntigravityTranscriptUsageSummary,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
 } from './antigravityTranscriptAdapter.js'
@@ -38,6 +59,9 @@ const DEFAULT_SUBAGENT_POLL_INTERVAL_MS = 1_000
 const DEFAULT_SUBAGENT_WAIT_FLUSH_MS = 1_500
 const DEFAULT_INCREMENTAL_FLUSH_MS = 400
 const DEFAULT_CHUNK_IDLE_FLUSH_MS = 3_000
+const DEFAULT_EXECUTOR_ERROR_MAX_RETRIES = 2
+const DEFAULT_EXECUTOR_ERROR_RETRY_DELAY_MS = 1_500
+const ANTIGRAVITY_RETRY_CONTINUE_PROMPT = 'Continue.'
 const ASYNC_SUBAGENT_LAUNCH_HEADER =
   'Async agent launched successfully.\nThe agent is working in the background. You will be notified automatically when it completes.'
 const TRANSCRIPT_BASELINE_SCAN_BYTES = 128 * 1024
@@ -47,6 +71,80 @@ const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,256}$/
 const ELICITATION_SELECT_KEY_RE = /^q([1-9]\d*)$/
 const ELICITATION_OTHER_KEY_RE = /^q([1-9]\d*)_other$/
 const ELICITATION_OTHER_DESC_PREFIX = 'Optional free-form answer to: '
+
+export type AntigravityExecutorWarning = {
+  message: string
+  retryable: boolean
+  errorStatus: number | null
+  errorType: string
+}
+
+const EXECUTOR_WARNING_LINE_RE = /^\n?⚠[ \t]+([^\r\n]+)\n?$/
+
+/**
+ * Recognizes standalone upstream executor error chunks injected by `agy acp`
+ * (e.g. `\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n`) while
+ * leaving ordinary assistant prose containing `⚠` untouched.
+ */
+export function parseAntigravityExecutorWarning(text: string): AntigravityExecutorWarning | null {
+  const match = EXECUTOR_WARNING_LINE_RE.exec(text)
+  if (!match) return null
+  const message = match[1]!.trim()
+  if (!message) return null
+  if (
+    /\bNOT_FOUND\s*\(code\s+404\):\s*Requested entity was not found\.?/i.test(message) ||
+    /\btransport error\s*\(NotFound,\s*HTTP\s*404\)/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 404, errorType: 'not_found' }
+  }
+  if (
+    /\b(?:Individual|Third-party)\s+quota reached\b/i.test(message) ||
+    /\bRESOURCE_EXHAUSTED\s*\(code\s+429\)/i.test(message) ||
+    /\bexhausted your (?:quota|capacity)\b/i.test(message)
+  ) {
+    return { message, retryable: false, errorStatus: 429, errorType: 'rate_limit' }
+  }
+  if (/\bprepaid balance is insufficient\b|\bprepaid wallet is empty\b/i.test(message)) {
+    return { message, retryable: false, errorStatus: 402, errorType: 'billing_error' }
+  }
+  if (/\bINVALID_ARGUMENT\s*\(code\s+400\)/i.test(message)) {
+    return { message, retryable: false, errorStatus: 400, errorType: 'api_error' }
+  }
+  if (/\bUNAUTHENTICATED\s*\(code\s+401\)/i.test(message)) {
+    return { message, retryable: false, errorStatus: 401, errorType: 'authentication_error' }
+  }
+  if (/\bPERMISSION_DENIED\s*\(code\s+403\)/i.test(message)) {
+    return { message, retryable: false, errorStatus: 403, errorType: 'permission_error' }
+  }
+  if (
+    /\bUNAVAILABLE\s*\(code\s+503\)/i.test(message) ||
+    /^agent executor error:.*\bService Unavailable\b/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 503, errorType: 'overloaded_error' }
+  }
+  if (
+    /\bINTERNAL\s*\(code\s+500\)/i.test(message) ||
+    /^agent executor error:.*\bInternal Server Error\b/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 500, errorType: 'api_error' }
+  }
+  if (
+    /\bDEADLINE_EXCEEDED\s*\(code\s+504\)/i.test(message) ||
+    /^agent executor error:.*\bGateway Timeout\b/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 504, errorType: 'timeout_error' }
+  }
+  if (/^agent executor error:.*\bBad Gateway\b/i.test(message)) {
+    return { message, retryable: true, errorStatus: 502, errorType: 'api_error' }
+  }
+  if (
+    /^There was a network issue connecting to the server,\s*please try again\.?$/i.test(message) ||
+    /^agent executor error:.*(?:request failed|connection reset|unexpected EOF|TLS handshake timeout|timeout)/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: null, errorType: 'connection_error' }
+  }
+  return null
+}
 
 type Frame = Record<string, unknown>
 type Option = { optionId: string; name: string; kind?: unknown }
@@ -189,6 +287,12 @@ type Turn = {
   transcriptDecoder: StringDecoder
   seenTranscriptSteps: Set<number>
   nativeEnd?: { result: Frame; error?: AntigravityError }
+  executorWarning?: AntigravityExecutorWarning
+  executorRetryAttempts: number
+  retryWaiting: boolean
+  activityDuringRetryWait: boolean
+  retryTimer?: ReturnType<typeof setTimeout>
+  retryAbort?: () => void
   replyOpen: boolean
   finishing: boolean
   cancelled: boolean
@@ -197,6 +301,7 @@ type Turn = {
   appendFailed: boolean
   chunkIdleTimer?: ReturnType<typeof setTimeout>
   cancelTimer?: ReturnType<typeof setTimeout>
+  fallbackAbort?: AbortController
   resolve: () => void
 }
 
@@ -214,13 +319,19 @@ type ProjectedTool = {
 export type AntigravityConversationOptions = {
   computerUseBridge?: AntigravityComputerUseBridge | null
   browserUseBridge?: AntigravityBrowserUseBridge | null
+  sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  themeDiyBridge?: AntigravityThemeDiyBridge | null
+  resolveInlineSessionReferences?: (sessionIds: string[], signal?: AbortSignal) => Promise<string | undefined>
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
+  onSessionTitleUpdated?: (title: string) => void
   antigravityAppDataDir?: string
   subagentPollIntervalMs?: number
   subagentWaitFlushMs?: number
   incrementalFlushMs?: number
   chunkIdleFlushMs?: number
+  executorErrorMaxRetries?: number
+  executorErrorRetryDelayMs?: number
   pendingForkSeedContext?: string
   onForkSeedConsumed?: () => Promise<void> | void
   sessionId?: string
@@ -229,7 +340,8 @@ export type AntigravityConversationOptions = {
 
 type ContextUsageState = {
   used: number
-  size: number
+  size?: number
+  model?: string
 }
 
 type CumulativeUsageState = {
@@ -879,6 +991,7 @@ export class AntigravityConversation {
   private firstTurnBaselineTokens?: number
   private firstTurnUserChars?: number
   private baselineDiskChecked = false
+  private resumedContextDiskChecked = false
   private cumulativeUsage: CumulativeUsageState = {
     inputTokens: 0,
     outputTokens: 0,
@@ -900,12 +1013,19 @@ export class AntigravityConversation {
   private readonly subagentWaitFlushMs: number
   private readonly incrementalFlushMs: number
   private readonly chunkIdleFlushMs: number
+  private readonly executorErrorMaxRetries: number
+  private readonly executorErrorRetryDelayMs: number
   private readonly computerUseBridge?: AntigravityComputerUseBridge | null
   private readonly browserUseBridge?: AntigravityBrowserUseBridge | null
+  private readonly sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  private readonly themeDiyBridge?: AntigravityThemeDiyBridge | null
+  private readonly resolveInlineSessionReferences?: (sessionIds: string[], signal?: AbortSignal) => Promise<string | undefined>
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
+  private readonly onSessionTitleUpdated?: (title: string) => void
   private readonly antigravityAppDataDir: string
   private lastProjectedPlanSignature?: string
+  private lastSessionTitle?: string
   private pendingForkSeedContext?: string
   private readonly onForkSeedConsumed?: () => Promise<void> | void
   private readonly fileTracker?: AntigravityTurnFileTracker
@@ -918,22 +1038,40 @@ export class AntigravityConversation {
   ) {
     this.computerUseBridge = options.computerUseBridge
     this.browserUseBridge = options.browserUseBridge
+    this.sessionReferenceBridge = options.sessionReferenceBridge
+    this.themeDiyBridge = options.themeDiyBridge
+    this.resolveInlineSessionReferences = options.resolveInlineSessionReferences
     this.onAvailableCommands = options.onAvailableCommands
     this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
+    this.onSessionTitleUpdated = options.onSessionTitleUpdated
     this.antigravityAppDataDir = options.antigravityAppDataDir ?? resolveDefaultAppDataDir()
     this.subagentPollIntervalMs = Math.max(20, options.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS)
     this.subagentWaitFlushMs = Math.max(0, options.subagentWaitFlushMs ?? DEFAULT_SUBAGENT_WAIT_FLUSH_MS)
     this.incrementalFlushMs = Math.max(0, options.incrementalFlushMs ?? DEFAULT_INCREMENTAL_FLUSH_MS)
     this.chunkIdleFlushMs = Math.max(0, options.chunkIdleFlushMs ?? DEFAULT_CHUNK_IDLE_FLUSH_MS)
+    this.executorErrorMaxRetries = Math.max(0, Math.trunc(options.executorErrorMaxRetries ?? DEFAULT_EXECUTOR_ERROR_MAX_RETRIES))
+    this.executorErrorRetryDelayMs = Math.max(0, Math.trunc(options.executorErrorRetryDelayMs ?? DEFAULT_EXECUTOR_ERROR_RETRY_DELAY_MS))
     this.pendingForkSeedContext = options.pendingForkSeedContext?.trim() || undefined
     this.onForkSeedConsumed = options.onForkSeedConsumed
     if (options.sessionId?.trim() && options.workDir?.trim()) {
       this.fileTracker = new AntigravityTurnFileTracker(options.sessionId.trim(), options.workDir.trim())
     }
     acp.onMessage = (method, params, id) => this.receive(method, params, id)
+    if (acp.initialContextUsage && (acp.initialContextUsage.used !== undefined || acp.initialContextUsage.size !== undefined)) {
+      this.contextUsage = {
+        used: acp.initialContextUsage.used ?? 0,
+        ...(acp.initialContextUsage.size && acp.initialContextUsage.size > 0
+          ? { size: acp.initialContextUsage.size }
+          : {}),
+      }
+    }
     if (acp.initialAvailableCommands.length > 0) {
       this.availableCommands = acp.initialAvailableCommands
       this.onAvailableCommands?.(this.availableCommands)
+    }
+    if (acp.initialSessionTitle) {
+      this.lastSessionTitle = acp.initialSessionTitle
+      this.onSessionTitleUpdated?.(acp.initialSessionTitle)
     }
   }
 
@@ -1183,10 +1321,64 @@ export class AntigravityConversation {
     this.firstTurnBaselineTokens = Math.max(0, observedPromptTokens - estimatedUserTokens)
   }
 
+  private resolveDefaultContextWindow(fallbackModel?: string): number {
+    const candidates = [this.acp.modelId, fallbackModel]
+    for (const candidate of candidates) {
+      const modelId = candidate?.trim()
+      if (!modelId || modelId === ANTIGRAVITY_DEFAULT_MODEL || modelId === 'Antigravity') continue
+      return getContextWindowForModel(modelId)
+    }
+    return MODEL_CONTEXT_WINDOW_DEFAULT
+  }
+
+  private ensureResumedContextUsageFromDisk(): void {
+    if (this.contextUsage !== undefined || this.resumedContextDiskChecked) return
+    this.resumedContextDiskChecked = true
+    const transcriptPath = this.resolveAntigravityTranscriptPath()
+    if (!transcriptPath) return
+    let fd: number | undefined
+    try {
+      const size = statSync(transcriptPath).size
+      if (!Number.isFinite(size) || size <= 0) return
+      const startOffset = Math.max(0, size - TRANSCRIPT_TAIL_MAX_READ_BYTES)
+      const readLength = size - startOffset
+      fd = openSync(transcriptPath, 'r')
+      const buffer = Buffer.allocUnsafe(readLength)
+      const bytesRead = readSync(fd, buffer, 0, readLength, startOffset)
+      if (bytesRead <= 0) return
+      let slice = buffer.subarray(0, bytesRead)
+      if (startOffset > 0) {
+        const firstNewline = slice.indexOf(0x0a)
+        if (firstNewline >= 0) slice = slice.subarray(firstNewline + 1)
+      }
+      const summary = parseAntigravityTranscriptUsageSummary(slice.toString('utf8'), startOffset > 0)
+      if (!summary) return
+      const step = summary.latestStep
+      const used = step.inputTokens + step.cacheReadInputTokens + step.cacheCreationInputTokens + step.outputTokens
+      if (used > 0) {
+        this.contextUsage = {
+          used,
+          ...(step.model ? { model: step.model } : {}),
+        }
+      }
+    } catch {
+      // Best-effort read-only fallback when resuming before the first live usage_update.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
   getContextUsageSnapshot(): Record<string, unknown> {
     this.ensureFirstTurnBaselineFromDisk()
+    this.ensureResumedContextUsageFromDisk()
     const used = this.contextUsage?.used ?? 0
-    const maxTokens = this.contextUsage?.size && this.contextUsage.size > 0 ? this.contextUsage.size : 200_000
+    const maxTokens = this.contextUsage?.size && this.contextUsage.size > 0
+      ? this.contextUsage.size
+      : this.resolveDefaultContextWindow(this.contextUsage?.model)
     const percentage = maxTokens > 0 ? Math.min(100, Math.round((used / maxTokens) * 100)) : 0
     const freeTokens = Math.max(0, maxTokens - used)
     const filledSquares = Math.min(100, Math.max(0, percentage))
@@ -1203,7 +1395,13 @@ export class AntigravityConversation {
       const buTokens = this.browserUseBridge?.isEnabled()
         ? Math.min(Math.max(0, baseline - cuTokens), estimateAntigravityBrowserUseTokens(this.browserUseBridge))
         : 0
-      const systemAndToolsTokens = Math.max(0, baseline - cuTokens - buTokens)
+      const srTokens = this.sessionReferenceBridge?.isEnabled()
+        ? Math.min(Math.max(0, baseline - cuTokens - buTokens), estimateAntigravitySessionReferenceTokens(this.sessionReferenceBridge))
+        : 0
+      const themeDiyTokens = this.themeDiyBridge?.isEnabled()
+        ? Math.min(Math.max(0, baseline - cuTokens - buTokens - srTokens), estimateAntigravityThemeDiyTokens(this.themeDiyBridge))
+        : 0
+      const systemAndToolsTokens = Math.max(0, baseline - cuTokens - buTokens - srTokens - themeDiyTokens)
       if (systemAndToolsTokens > 0) {
         categories.push({ name: 'System & tools', tokens: systemAndToolsTokens, color: '#6366f1' })
       }
@@ -1212,6 +1410,12 @@ export class AntigravityConversation {
       }
       if (buTokens > 0) {
         categories.push({ name: 'MCP tools (Browser Use)', tokens: buTokens, color: '#14b8a6' })
+      }
+      if (srTokens > 0) {
+        categories.push({ name: 'MCP tools (Session Reference)', tokens: srTokens, color: '#8b5cf6' })
+      }
+      if (themeDiyTokens > 0) {
+        categories.push({ name: 'MCP tools (Theme DIY)', tokens: themeDiyTokens, color: '#ec4899' })
       }
       if (messageTokens > 0) {
         categories.push({ name: 'Messages', tokens: messageTokens, color: '#7c3aed' })
@@ -1275,7 +1479,9 @@ export class AntigravityConversation {
         webSearchRequests: 0,
         costUSD: 0,
         costDisplay: '$0.00',
-        contextWindow: this.contextUsage?.size ?? 200_000,
+        contextWindow: this.contextUsage?.size && this.contextUsage.size > 0
+          ? this.contextUsage.size
+          : this.resolveDefaultContextWindow(this.contextUsage?.model),
         maxOutputTokens: 0,
       }],
     }
@@ -1296,6 +1502,8 @@ export class AntigravityConversation {
     void this.browserUseBridge?.cleanupAfterTurn()
     const turn = this.turn
     if (turn) {
+      turn.fallbackAbort?.abort()
+      turn.fallbackAbort = undefined
       this.clearTurnTimers(turn)
       turn.replyOpen = false
       this.cancelPermissions(turn)
@@ -1344,6 +1552,8 @@ export class AntigravityConversation {
     const prompt = this.buildPromptBlocks(userContent)
     this.computerUseBridge?.resetTurnAbort()
     this.browserUseBridge?.resetTurnAbort()
+    this.sessionReferenceBridge?.resetTurnAbort()
+    this.themeDiyBridge?.resetTurnAbort()
     for (const [id, tool] of this.tools) {
       if (!tool) {
         this.tools.delete(id)
@@ -1386,6 +1596,10 @@ export class AntigravityConversation {
     if (!turn) return false
     const prompt = this.buildPromptBlocks(userContent)
     if (!this.canSteerTurn(turn, userContent)) return false
+    turn.fallbackAbort?.abort()
+    turn.fallbackAbort = undefined
+    this.sessionReferenceBridge?.resetTurnAbort()
+    this.themeDiyBridge?.resetTurnAbort()
     this.clearTurnTimers(turn)
     this.flushChunk(turn)
     turn.enrichableToolUses.clear()
@@ -1400,6 +1614,9 @@ export class AntigravityConversation {
     // (which agy acp immediately resolves with stopReason: 'end_turn') from
     // prematurely settling this turn.
     turn.nativeEnd = undefined
+    turn.executorWarning = undefined
+    turn.executorRetryAttempts = 0
+    turn.activityDuringRetryWait = false
     turn.replyOpen = false
     turn.userUuid = uuid
     const seq = ++turn.promptSeq
@@ -1416,11 +1633,15 @@ export class AntigravityConversation {
     this.toolStartedAt.clear()
     this.computerUseBridge?.abortCurrentTurn()
     this.browserUseBridge?.abortCurrentTurn()
+    this.sessionReferenceBridge?.abortCurrentTurn()
+    this.themeDiyBridge?.abortCurrentTurn()
     const sent = this.acp.cancel()
     this.settleRemainingSubagentsAsStopped()
     if (!turn) {
       return sent
     }
+    turn.fallbackAbort?.abort()
+    turn.fallbackAbort = undefined
     this.clearTurnTimers(turn)
     this.pauseModelPhase(turn)
     this.flushSubagentPhase(turn)
@@ -1839,6 +2060,30 @@ export class AntigravityConversation {
       }
     }
 
+    const sessionReferenceToolName = resolveAntigravitySessionReferenceToolName(rawName)
+    if (sessionReferenceToolName) {
+      return {
+        name: sessionReferenceToolName,
+        input: rawInput,
+        displayName: title,
+        antigravityToolName: rawName,
+        ...(subagentName ? { subagentName } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      }
+    }
+
+    const themeDiyToolName = resolveAntigravityThemeDiyToolName(rawName)
+    if (themeDiyToolName) {
+      return {
+        name: themeDiyToolName,
+        input: rawInput,
+        displayName: title,
+        antigravityToolName: rawName,
+        ...(subagentName ? { subagentName } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      }
+    }
+
     return {
       name: fallbackToolName(tool),
       input: rawInput,
@@ -1870,6 +2115,9 @@ export class AntigravityConversation {
       transcriptDecoder: new StringDecoder('utf8'),
       seenTranscriptSteps: new Set(),
       nativeEnd: detached ? { result: {} } : undefined,
+      executorRetryAttempts: 0,
+      retryWaiting: false,
+      activityDuringRetryWait: false,
       replyOpen: false, finishing: false, cancelled: false,
       enrichableToolUses: new Map(),
       appendFailed: false,
@@ -2136,14 +2384,19 @@ export class AntigravityConversation {
       if (!childId) continue
 
       const registryRecord = registryById.get(childId)
-      const transcriptPath = antigravityTranscriptPath(childId, this.antigravityAppDataDir)
+      const fullTranscriptPath = antigravityFullTranscriptPath(childId, this.antigravityAppDataDir)
+      const compactTranscriptPath = antigravityTranscriptPath(childId, this.antigravityAppDataDir)
       let transcriptStat: { size: number; mtimeMs: number } | null = null
-      if (transcriptPath) {
+      for (const candidatePath of [fullTranscriptPath, compactTranscriptPath]) {
+        if (!candidatePath) continue
         try {
-          const st = statSync(transcriptPath)
-          if (st.isFile()) transcriptStat = { size: st.size, mtimeMs: st.mtimeMs }
+          const st = statSync(candidatePath)
+          if (st.isFile() && (st.size > 0 || candidatePath === compactTranscriptPath)) {
+            transcriptStat = { size: st.size, mtimeMs: st.mtimeMs }
+            break
+          }
         } catch {
-          transcriptStat = null
+          // Try fallback path
         }
       }
 
@@ -2321,9 +2574,23 @@ export class AntigravityConversation {
     }
   }
 
+  private clearRetryTimer(turn: Turn): void {
+    if (turn.retryTimer !== undefined) {
+      clearTimeout(turn.retryTimer)
+      turn.retryTimer = undefined
+    }
+    turn.retryWaiting = false
+    const abort = turn.retryAbort
+    if (abort) {
+      turn.retryAbort = undefined
+      abort()
+    }
+  }
+
   private clearTurnTimers(turn: Turn): void {
     this.clearChunkIdleTimer(turn)
     this.clearFlushTimer(turn)
+    this.clearRetryTimer(turn)
   }
 
   private persistChunkCheckpoint(turn: Turn): void {
@@ -2433,6 +2700,54 @@ export class AntigravityConversation {
     await this.persistTurnSnapshot(snapshot)
   }
 
+  private supportsSessionReferenceMcp(): boolean {
+    if (this.acp.supportsHttpMcp === false) return false
+    return Boolean(this.sessionReferenceBridge?.isEnabled())
+  }
+
+  private async rewriteSessionReferenceFallbackPrompt(
+    prompt: Frame[],
+    signal?: AbortSignal,
+  ): Promise<Frame[]> {
+    if (this.supportsSessionReferenceMcp()) return prompt
+    let targetIndex = -1
+    let parsed: { content: string; sessionReferences?: { sessionId: string }[] } | undefined
+    for (let i = prompt.length - 1; i >= 0; i--) {
+      const block = prompt[i]
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      const candidate = splitSessionReferenceContext(block.text)
+      if (candidate.sessionReferences?.length) {
+        targetIndex = i
+        parsed = candidate
+        break
+      }
+    }
+    if (targetIndex < 0 || !parsed?.sessionReferences?.length) return prompt
+
+    const sessionIds = parsed.sessionReferences.map(ref => ref.sessionId)
+    let inlineContext: string | undefined
+    if (this.resolveInlineSessionReferences) {
+      try {
+        inlineContext = await this.resolveInlineSessionReferences(sessionIds, signal)
+      } catch {
+        if (signal?.aborted) return prompt
+        inlineContext = undefined
+      }
+    }
+    if (signal?.aborted) return prompt
+    const fallbackBlock = inlineContext?.trim()
+      || [
+        '<referenced_sessions_context>',
+        'The connected Antigravity CLI version does not support HTTP MCP, so the referenced sessions could not be read automatically. Ask the user to upgrade Antigravity CLI or paste the relevant context.',
+        `Referenced session IDs: ${sessionIds.join(', ')}`,
+        '</referenced_sessions_context>',
+      ].join('\n')
+    const rewrittenText = parsed.content ? `${parsed.content}\n\n${fallbackBlock}` : fallbackBlock
+    const next = [...prompt]
+    next[targetIndex] = { ...prompt[targetIndex]!, text: rewrittenText }
+    return next
+  }
+
   private async run(
     turn: Turn,
     seq: number,
@@ -2466,13 +2781,198 @@ export class AntigravityConversation {
         } else if (user) {
           this.emit({ ...user, isReplay: true })
         }
-        this.listening = true
-        this.startModelPhase(turn)
-        result = await this.acp.prompt(prompt)
-        if (result.stopReason === 'refusal') {
-          error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity declined the request.')
+        let effectivePrompt = prompt
+        if (!turn.isCompact) {
+          const fallbackController = new AbortController()
+          turn.fallbackAbort?.abort()
+          turn.fallbackAbort = fallbackController
+          try {
+            effectivePrompt = await this.rewriteSessionReferenceFallbackPrompt(prompt, fallbackController.signal)
+          } finally {
+            if (turn.fallbackAbort === fallbackController) {
+              turn.fallbackAbort = undefined
+            }
+          }
+          if (seq === 1 && this.firstTurnBaselineTokens === undefined) {
+            this.firstTurnUserChars = countUserContentChars(effectivePrompt)
+          }
+        }
+        if (!turn.cancelled && seq === turn.promptSeq) {
+          const outcome = await this.executePromptLoop(turn, seq, effectivePrompt)
+          result = outcome.result
+          error = outcome.error
         }
       }
+    } catch (cause) {
+      error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
+    } finally {
+      if (seq === turn.promptSeq) {
+        this.pauseModelPhase(turn)
+      }
+    }
+    if (seq !== turn.promptSeq) {
+      addAccumulatedUsage(turn.accumulatedUsage, readPromptUsage(result.usage))
+      return
+    }
+    clearTimeout(turn.cancelTimer)
+    this.finishPromptQuestion(turn, result.stopReason === 'end_turn' && !turn.cancelled && !error)
+    turn.nativeEnd = { result, error }
+    this.maybeFinish(turn)
+  }
+
+  private canRetryExecutorWarning(turn: Turn, warning: AntigravityExecutorWarning): boolean {
+    return (
+      warning.retryable &&
+      !turn.cancelled &&
+      !turn.isCompact &&
+      !turn.promptQuestion &&
+      turn.permissions.size === 0 &&
+      this.acp.isOpen &&
+      turn.executorRetryAttempts < this.executorErrorMaxRetries
+    )
+  }
+
+  private noteLiveAgentActivity(turn: Turn): void {
+    turn.executorWarning = undefined
+    if (!turn.retryWaiting) return
+    turn.activityDuringRetryWait = true
+    turn.replyOpen = true
+    this.clearRetryTimer(turn)
+  }
+
+  private waitForRetryDelay(turn: Turn, seq: number, delayMs: number): Promise<boolean> {
+    if (turn.cancelled || seq !== turn.promptSeq || !this.acp.isOpen) {
+      return Promise.resolve(false)
+    }
+    if (delayMs <= 0) return Promise.resolve(true)
+    return new Promise<boolean>(resolve => {
+      let settled = false
+      const done = (proceed: boolean) => {
+        if (settled) return
+        settled = true
+        if (turn.retryTimer !== undefined) {
+          clearTimeout(turn.retryTimer)
+          turn.retryTimer = undefined
+        }
+        turn.retryWaiting = false
+        if (turn.retryAbort === abort) turn.retryAbort = undefined
+        resolve(proceed)
+      }
+      const abort = () => done(false)
+      turn.retryWaiting = true
+      turn.activityDuringRetryWait = false
+      turn.retryAbort = abort
+      turn.retryTimer = setTimeout(() => {
+        done(!turn.cancelled && seq === turn.promptSeq && this.acp.isOpen)
+      }, delayMs)
+    })
+  }
+
+  private async executePromptLoop(
+    turn: Turn,
+    seq: number,
+    initialPrompt: Frame[],
+    initialWarning?: AntigravityExecutorWarning,
+  ): Promise<{ result: Frame; error?: AntigravityError }> {
+    let result: Frame = {}
+    let error: AntigravityError | undefined
+    let currentPrompt = initialPrompt
+    let pendingWarning = initialWarning
+
+    while (!turn.cancelled && seq === turn.promptSeq) {
+      if (pendingWarning) {
+        const warning = pendingWarning
+        pendingWarning = undefined
+        if (!this.canRetryExecutorWarning(turn, warning)) {
+          error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+          break
+        }
+        turn.executorRetryAttempts += 1
+        const delayMs = this.executorErrorRetryDelayMs * turn.executorRetryAttempts
+        this.emit({
+          type: 'system',
+          subtype: 'api_retry',
+          attempt: turn.executorRetryAttempts,
+          max_retries: this.executorErrorMaxRetries,
+          retry_delay_ms: delayMs,
+          error_status: warning.errorStatus,
+          error: warning.errorType,
+          error_message: warning.message,
+        })
+        const proceed = await this.waitForRetryDelay(turn, seq, delayMs)
+        if (!proceed) {
+          if (turn.activityDuringRetryWait) {
+            turn.activityDuringRetryWait = false
+          } else if (!turn.cancelled && seq === turn.promptSeq && !this.acp.isOpen) {
+            error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+          }
+          break
+        }
+        currentPrompt = [{ type: 'text', text: ANTIGRAVITY_RETRY_CONTINUE_PROMPT }]
+      }
+
+      turn.executorWarning = undefined
+      this.listening = true
+      this.startModelPhase(turn)
+      try {
+        result = await this.acp.prompt(currentPrompt)
+      } finally {
+        if (seq === turn.promptSeq) {
+          this.pauseModelPhase(turn)
+        }
+      }
+      if (turn.cancelled || seq !== turn.promptSeq) break
+      if (result.stopReason === 'refusal') {
+        error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity declined the request.')
+        break
+      }
+      const warning = turn.executorWarning
+      if (!warning) break
+      turn.executorWarning = undefined
+      if (!this.canRetryExecutorWarning(turn, warning)) {
+        error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+        break
+      }
+      addAccumulatedUsage(turn.accumulatedUsage, readPromptUsage(result.usage))
+      result = {}
+      pendingWarning = warning
+    }
+    return { result, error }
+  }
+
+  private handleDetachedExecutorWarning(turn: Turn, warning: AntigravityExecutorWarning): void {
+    if (turn.cancelled || turn.finishing) return
+    if (this.canRetryExecutorWarning(turn, warning)) {
+      turn.nativeEnd = undefined
+      turn.replyOpen = false
+      const seq = ++turn.promptSeq
+      void this.runDetachedWarningRetry(turn, seq, warning)
+      return
+    }
+    turn.executorWarning = undefined
+    turn.replyOpen = false
+    turn.nativeEnd = {
+      result: turn.nativeEnd?.result ?? {},
+      error: new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message),
+    }
+  }
+
+  private async runDetachedWarningRetry(
+    turn: Turn,
+    seq: number,
+    warning: AntigravityExecutorWarning,
+  ): Promise<void> {
+    let result: Frame = {}
+    let error: AntigravityError | undefined
+    try {
+      const outcome = await this.executePromptLoop(
+        turn,
+        seq,
+        [{ type: 'text', text: ANTIGRAVITY_RETRY_CONTINUE_PROMPT }],
+        warning,
+      )
+      result = outcome.result
+      error = outcome.error
     } catch (cause) {
       error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
     } finally {
@@ -3030,6 +3530,14 @@ export class AntigravityConversation {
       }
       return
     }
+    if (update.sessionUpdate === 'session_info_update') {
+      const title = parseAntigravitySessionTitle(update.title)
+      if (title && title !== this.lastSessionTitle) {
+        this.lastSessionTitle = title
+        this.onSessionTitleUpdated?.(title)
+      }
+      return
+    }
 
     if (!matches) return
     let turn = this.turn
@@ -3038,7 +3546,20 @@ export class AntigravityConversation {
       case 'agent_thought_chunk': {
         const text = textContent(update.content)
         if (!text) return
+        const executorWarning = update.sessionUpdate === 'agent_message_chunk'
+          ? parseAntigravityExecutorWarning(text)
+          : null
+        if (executorWarning) {
+          turn ??= this.beginTurn(true)
+          this.flushChunk(turn)
+          turn.executorWarning = executorWarning
+          if (turn.nativeEnd) {
+            this.handleDetachedExecutorWarning(turn, executorWarning)
+          }
+          break
+        }
         turn ??= this.beginTurn(true)
+        this.noteLiveAgentActivity(turn)
         this.recordModelChunk(turn)
         const question = turn.promptQuestion
         if (update.sessionUpdate === 'agent_message_chunk' && question?.tool.status === 'pending' && question.buffered !== question.echo) {
@@ -3059,6 +3580,9 @@ export class AntigravityConversation {
         // interaction_*（含 <childConvId>:interaction_*）等权限 RPC；ask_question 等 elicitation/create 或旧版终端回退。
         if (typeof update.toolCallId !== 'string' || isInteractionToolCallId(update.toolCallId) || this.tools.has(update.toolCallId)) return
         turn ??= this.beginTurn(true)
+        if (!parseSubagentToolCallPrefix(update.toolCallId)) {
+          this.noteLiveAgentActivity(turn)
+        }
         if (
           turn.nativeEnd
           && !parseSubagentToolCallPrefix(update.toolCallId)
@@ -3141,11 +3665,12 @@ export class AntigravityConversation {
       }
       case 'usage_update': {
         const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
-        const size = typeof update.size === 'number' && Number.isFinite(update.size) ? update.size : undefined
+        const size = typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0 ? update.size : undefined
         if (used !== undefined || size !== undefined) {
+          const nextSize = size ?? this.contextUsage?.size
           this.contextUsage = {
             used: used ?? this.contextUsage?.used ?? 0,
-            size: size ?? this.contextUsage?.size ?? 200_000,
+            ...(nextSize !== undefined ? { size: nextSize } : {}),
           }
         }
         if (used !== undefined && used > 0 && !turn?.isCompact) {
@@ -3184,11 +3709,13 @@ export class AntigravityConversation {
       return
     }
 
-    // Auto-approve our own injected Computer Use / Browser Use MCP servers when globally enabled in Settings.
+    // Auto-approve our own injected Computer Use / Browser Use / read-only Session Reference / Theme DIY MCP servers.
     const rawToolName = typeof mergedTool.name === 'string' ? mergedTool.name : undefined
     const autoApproveInjectedMcp =
       (this.computerUseBridge?.isEnabled() && isAntigravityComputerUseToolName(rawToolName)) ||
-      (this.browserUseBridge?.isEnabled() && isAntigravityBrowserUseToolName(rawToolName))
+      (this.browserUseBridge?.isEnabled() && isAntigravityBrowserUseToolName(rawToolName)) ||
+      (this.sessionReferenceBridge?.isEnabled() && isAntigravitySessionReferenceToolName(rawToolName)) ||
+      (this.themeDiyBridge?.isEnabled() && isAntigravityThemeDiyToolName(rawToolName))
     if (!question && autoApproveInjectedMcp) {
       const allowOption = options.find(option => option.kind === 'allow_once')
         ?? options.find(option => option.kind === 'allow_always')

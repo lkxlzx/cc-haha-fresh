@@ -28,6 +28,7 @@ import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../store
 import { useTeamStore } from '../../stores/teamStore'
 import { teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useProviderStore } from '../../stores/providerStore'
 import { isTouchH5Document } from '../../lib/touchH5'
 import {
   formatWorkspaceReferencePrompt,
@@ -322,10 +323,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const sideChat = useSideChatStore(state => activeTabId ? state.entries[activeTabId] : undefined)
   const listedSession = useSessionStore((state) => activeTabId ? state.sessions.find((session) => session.id === activeTabId) ?? null : null)
   const activeSession = listedSession ?? (sideChat ? { ...sideChat, id: sideChat.sessionId, workDirExists: true, workspaceState: 'available' as const, messageCount: 1, projectRoot: sideChat.workDir } : null)
+  const antigravity = useProviderStore((state) => state.antigravity)
+  const antigravityEnabled = useProviderStore((state) => state.antigravityEnabled)
+  const antigravityAvailable = Boolean(antigravity && antigravity.status !== 'not_installed' && antigravityEnabled)
   const isLean = listedSession?.agentProfile === 'lean'
-  const isAntigravity = runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID ||
-    listedSession?.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID ||
-    sideChat?.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID
+  const isAntigravity = runtimeSelection
+    ? runtimeSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+    : listedSession?.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID ||
+      sideChat?.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID
   const loadedMessageCount = sessionState?.messages?.length ?? 0
   const messageCount = Math.max(loadedMessageCount, activeSession?.messageCount ?? 0)
   const memberInfo = useTeamStore((s) => activeTabId ? s.getMemberBySessionId(activeTabId) : null)
@@ -1114,7 +1119,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       : undefined
     const createOptions = repository || permissionMode || isAntigravity
       ? {
-          ...(repository ? { repository: isAntigravity ? { ...repository, worktree: false } : repository } : {}),
+          ...(repository ? { repository } : {}),
           ...(permissionMode ? { permissionMode } : {}),
           ...(isAntigravity ? {
             launchProviderId: ANTIGRAVITY_ACP_PROVIDER_ID,
@@ -1777,7 +1782,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       trigger={isMobileComposer ? 'elevatedOnly' : 'quiet'}
       // On the desktop the trigger sits at the right of the card: a menu that
       // opened rightwards from it ran past the card and the window edge.
-      menuAlign={isMobileComposer ? 'left' : 'right'}
+      // In compact narrow composers (e.g. Theme DIY / side chat), the shield
+      // sits near the left edge of the toolbar so align left to prevent clipping.
+      menuAlign={isMobileComposer || useCompactControls ? 'left' : 'right'}
     />
   )
 
@@ -2324,7 +2331,23 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 <ModelSelector
                   ref={modelSelectorRef}
                   runtimeKey={activeTabId}
-                  lockedProviderId={isAntigravity ? ANTIGRAVITY_ACP_PROVIDER_ID : sideChat ? runtimeSelection?.providerId ?? null : undefined}
+                  includeAntigravity={
+                    Boolean(
+                      sideChat?.parentSessionId === '__theme_diy__' &&
+                      !isActive &&
+                      antigravityAvailable,
+                    )
+                  }
+                  allowCrossEngineSwitch={sideChat?.parentSessionId === '__theme_diy__'}
+                  lockedProviderId={
+                    sideChat?.parentSessionId === '__theme_diy__'
+                      ? undefined
+                      : isAntigravity
+                        ? ANTIGRAVITY_ACP_PROVIDER_ID
+                        : sideChat
+                          ? runtimeSelection?.providerId ?? null
+                          : undefined
+                  }
                   disabled={isActive}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
@@ -2422,7 +2445,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               useWorktree={launchUseWorktree}
               onUseWorktreeChange={setLaunchUseWorktree}
               onLaunchReadyChange={setLaunchReady}
-              worktreeSupported={!isAntigravity}
               disabled={isActive || launchTransitioning}
               placement={useCompactControls ? 'outside' : 'toolbar'}
             />
