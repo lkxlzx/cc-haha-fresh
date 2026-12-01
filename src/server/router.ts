@@ -30,11 +30,13 @@ import { handleMcpApi } from './api/mcp.js'
 import { handleDiagnosticsApi } from './api/diagnostics.js'
 import { handleDoctorApi } from './api/doctor.js'
 import { handleH5AccessApi } from './api/h5-access.js'
+import { handleServerAuthApi, handleServerPairApi } from './api/server-auth.js'
 import { handleActivityStatsApi } from './api/activityStats.js'
 import { handleUsageSummaryApi } from './api/usage-summary.js'
 import { handleOpenTargetsApi } from './api/open-targets.js'
 import { handleMemoryApi } from './api/memory.js'
 import { handleDesktopUiApi } from './api/desktop-ui.js'
+import { handleThemesApi } from './api/themes.js'
 import { handleTracesApi } from './api/traces.js'
 import { handleWorkflowsApi } from './api/workflows.js'
 import { handleVoiceApi } from './api/voice.js'
@@ -58,15 +60,23 @@ export async function handleApiRequest(req: Request, url: URL, context: ApiReque
 async function handleApiRequestWithoutPerformance(req: Request, url: URL, context: ApiRequestContext = {}): Promise<Response> {
   const mobileParts = url.pathname.split('/').filter(Boolean)
   if (mobileParts[1] === 'sessions' && mobileParts[2] === 'mobile-push') return handleMobilePushApi(req, mobileParts, context)
-  if (!context.remoteBrowser) return routeApiRequest(req, url)
+  if (!context.remoteBrowser) return routeApiRequest(req, url, context)
   const parts = url.pathname.split('/').filter(Boolean)
-  if (parts[1] === 'usage-summary') {
+  if (
+    parts[1] === 'usage-summary' ||
+    parts[1] === 'themes' ||
+    parts[1] === 'server-auth' ||
+    parts[1] === 'server-pair' ||
+    (parts[1] === 'skills' && req.method !== 'GET') ||
+    (parts[1] === 'mcp' && parts[2] === 'preflight') ||
+    (parts[1] === 'adapters' && parts[2] === 'runtime' && parts[3] === 'restart')
+  ) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
   }
   const isProvider = parts[1] === 'providers'
   const isSettings = parts[1] === 'settings'
   const isBrowserUse = parts[1] === 'browser-use'
-  if (!isProvider && !isSettings && !isBrowserUse) return routeApiRequest(req, url)
+  if (!isProvider && !isSettings && !isBrowserUse) return routeApiRequest(req, url, context)
   if (
     (isProvider && !remoteProviderRouteAllowed(parts, req.method)) ||
     (isSettings && !remoteSettingsRouteAllowed(parts, req.method)) ||
@@ -110,7 +120,7 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
       }
       req = new Request(req.url, { method: req.method, headers: req.headers, body: JSON.stringify(input) })
     }
-    const response = await routeApiRequest(req, url)
+    const response = await routeApiRequest(req, url, context)
     if (!response.ok) return response
     const body = await response.json() as Record<string, unknown>
     if (isSettings && req.method === 'GET') return Response.json(projectRemoteSettings(body))
@@ -118,6 +128,10 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
     if (isProvider) {
       if (Array.isArray(body.providers)) body.providers = (body.providers as SavedProvider[]).map(projectRemoteProvider)
       if (body.provider && typeof body.provider === 'object') body.provider = projectRemoteProvider(body.provider as SavedProvider)
+      if (body.updateCheck && typeof body.updateCheck === 'object' && !Array.isArray(body.updateCheck)) {
+        const { error: _hostError, ...safeUpdateCheck } = body.updateCheck as Record<string, unknown>
+        body.updateCheck = safeUpdateCheck
+      }
     }
     return Response.json(body, { status: response.status })
   } catch {
@@ -125,7 +139,7 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
   }
 }
 
-async function routeApiRequest(req: Request, url: URL): Promise<Response> {
+async function routeApiRequest(req: Request, url: URL, context: ApiRequestContext = {}): Promise<Response> {
   const path = url.pathname
   const segments = path.split('/').filter(Boolean) // ['api', 'sessions', ...]
 
@@ -168,7 +182,7 @@ async function routeApiRequest(req: Request, url: URL): Promise<Response> {
       return handleAgentsApi(req, url, segments)
 
     case 'status':
-      return handleStatusApi(req, url, segments)
+      return handleStatusApi(req, url, segments, context.requestKind ?? (context.remoteBrowser ? 'h5-browser' : 'local-trusted'))
 
     case 'teams':
       return handleTeamsApi(req, url, segments)
@@ -226,6 +240,12 @@ async function routeApiRequest(req: Request, url: URL): Promise<Response> {
     case 'h5-access':
       return handleH5AccessApi(req, url, segments)
 
+    case 'server-pair':
+      return handleServerPairApi(req, url, segments, { serverPort: context.serverPort ?? 3456 })
+
+    case 'server-auth':
+      return handleServerAuthApi(req, url, segments, { serverPort: context.serverPort ?? 3456 })
+
     case 'activity-stats':
       return handleActivityStatsApi(req, url, segments)
 
@@ -241,6 +261,9 @@ async function routeApiRequest(req: Request, url: URL): Promise<Response> {
     case 'desktop-ui':
       return handleDesktopUiApi(req, url, segments)
 
+    case 'themes':
+      return handleThemesApi(req, url, segments)
+
     case 'voice':
       return handleVoiceApi(req, url, segments)
 
@@ -248,7 +271,7 @@ async function routeApiRequest(req: Request, url: URL): Promise<Response> {
       return handleTracesApi(req, url, segments)
 
     case 'filesystem':
-      return handleFilesystemRoute(url.pathname, url, req.signal, req.headers)
+      return handleFilesystemRoute(url.pathname, url, req.signal, req.headers, req)
 
     case 'mobile-update':
       return handleMobileUpdateApi(req, url, segments)

@@ -1,5 +1,9 @@
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
-import { getSideChat, isSideChatId } from '../services/sideChatRegistry.js'
+import { getSideChat, isSideChatId, THEME_DIY_PARENT_SENTINEL, type SideChat } from '../services/sideChatRegistry.js'
+
+function isThemeDiySideChat(side: SideChat | undefined): side is SideChat {
+  return Boolean(side && side.parentSessionId === THEME_DIY_PARENT_SENTINEL)
+}
 import { migrationMaintenance } from '../migrationMaintenance.js'
 /**
  * WebSocket connection handler
@@ -242,6 +246,7 @@ const sessionTitleState = new Map<string, {
   startedGenerationKeys: Set<string>
   generationSeq: number
 }>()
+const antigravityTitleSyncSeq = new Map<string, symbol>()
 
 type RuntimeOverride = {
   providerId: string | null
@@ -867,8 +872,13 @@ function translateCliUsage(usage: unknown): TokenUsage {
 export type WebSocketData = {
   sessionId: string
   connectedAt: number
-  /** `p2p` is the desktop WebRTC endpoint's relay link; index.ts routes it to the P2P broker. */
-  channel: 'client' | 'sdk' | 'p2p'
+  /** `p2p` is the desktop WebRTC endpoint's relay link; `browser-live` streams CDP screencast frames. */
+  channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
+  browserLiveTabId?: string
+  browserLiveDetach?: () => void
+  browserLiveClosed?: boolean
+  /** True when the WebSocket client connected remotely (remote Desktop or remote H5 browser). */
+  remoteClient?: boolean
   clientKind?: 'full' | 'pet'
   /** Only a machine-token authenticated local socket may take over an IM lease. */
   powerActivityLeaseAuthorized?: boolean
@@ -888,6 +898,21 @@ export type WebSocketData = {
 // Active WebSocket clients, grouped by session. Desktop, H5, and IM adapters can
 // legitimately watch the same running session at the same time.
 const activeSessions = new Map<string, Set<SessionConnection>>()
+
+/**
+ * Returns true when at least one active WebSocket client attached to `sessionId`
+ * is a remote client (e.g. a laptop connected to a Mac mini Desktop Host or H5).
+ */
+export function isSessionObservedByRemoteClient(sessionId: string): boolean {
+  const clients = activeSessions.get(sessionId)
+  if (!clients || clients.size === 0) return false
+  for (const client of clients) {
+    if (client.data.channel === 'client' && client.data.remoteClient) {
+      return true
+    }
+  }
+  return false
+}
 let activePetClient: SessionConnection | null = null
 
 const clientOutputCallbacks = new Map<
@@ -1249,13 +1274,13 @@ async function handleUserMessage(
       sendError(ws, 'Antigravity is still responding. Stop or wait for the current response before sending another message.', 'ANTIGRAVITY_TURN_BUSY')
       return
     }
-    const steerContent = await resolveSessionReferenceContext(
-      message.content,
-      message.sessionReferences,
-      async id => Boolean(await sessionService.getSessionSummary(id)),
-    )
     let steerResult: 'steered' | 'busy' | 'not_responding'
     try {
+      const steerContent = await resolveSessionReferenceContext(
+        message.content,
+        message.sessionReferences,
+        async id => Boolean(await sessionService.getSessionSummary(id)),
+      )
       steerResult = await conversationService.steerAntigravityMessage(
         sessionId,
         steerContent,
@@ -1265,10 +1290,11 @@ async function handleUserMessage(
     } catch (err) {
       releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
       const isAntigravityError = err instanceof AntigravityError
+      const isApiError = err instanceof ApiError
       sendMessage(ws, {
         type: 'error',
-        message: isAntigravityError ? err.message : 'The request could not be sent to Antigravity.',
-        code: isAntigravityError ? err.code : 'ANTIGRAVITY_TURN_BUSY',
+        message: isApiError || isAntigravityError ? err.message : 'The request could not be sent to Antigravity.',
+        code: isApiError ? err.code : isAntigravityError ? err.code : 'ANTIGRAVITY_TURN_BUSY',
         retryable: false,
       })
       return
@@ -2263,7 +2289,8 @@ async function handleDesktopClearCommand(
   ws: SessionConnection,
 ) {
   const { sessionId } = ws.data
-  if (isSideChatId(sessionId)) {
+  const side = getSideChat(sessionId)
+  if (isSideChatId(sessionId) && !isThemeDiySideChat(side)) {
     sendToSession(sessionId, {
       type: 'error',
       message: 'Open a new side chat to clear temporary history',
@@ -2320,8 +2347,14 @@ async function performDesktopClearCommand(
     clearPrewarmState(sessionId)
   }
 
+  const side = getSideChat(sessionId)
   try {
-    await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
+    if (isThemeDiySideChat(side)) {
+      side.started = false
+      side.cliSessionId = crypto.randomUUID()
+    } else {
+      await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
+    }
     forgetAntigravitySwarmSessionMappingsForSession(sessionId)
   } catch (err) {
     sessionClearInProgress.delete(sessionId)
@@ -2347,6 +2380,7 @@ async function performDesktopClearCommand(
   taskNotificationPersistence.delete(sessionId)
   sessionSlashCommands.delete(sessionId)
   sessionTitleState.delete(sessionId)
+  antigravityTitleSyncSeq.delete(sessionId)
   cleanupStreamState(sessionId)
   sessionClearInProgress.delete(sessionId)
 
@@ -2557,17 +2591,25 @@ function extractSessionModeUpdate(
   return undefined
 }
 
-function waitForTurnResultOrTimeout(sessionId: string, timeoutMs: number): Promise<void> {
+function waitForTurnResultOrTimeout(
+  sessionId: string,
+  timeoutMs: number,
+): Promise<{ observedPermissionMode?: PermissionMode }> {
   return new Promise((resolve) => {
+    let observedPermissionMode: PermissionMode | undefined
     const timeout = setTimeout(() => {
       conversationService.removeOutputCallback(sessionId, callback)
-      resolve()
+      resolve({ observedPermissionMode })
     }, timeoutMs)
     const callback = (msg: any) => {
+      const mode = getCliPermissionModeBroadcast(msg)
+      if (mode) {
+        observedPermissionMode = mode
+      }
       if (msg?.type !== 'result') return
       clearTimeout(timeout)
       conversationService.removeOutputCallback(sessionId, callback)
-      resolve()
+      resolve({ observedPermissionMode })
     }
     conversationService.onOutput(sessionId, callback)
   })
@@ -2580,7 +2622,7 @@ function rejectStartedSideChatProviderChange(
 ): boolean {
   const { sessionId } = ws.data
   const side = getSideChat(sessionId)
-  if (!side?.started) return false
+  if (!side?.started || isThemeDiySideChat(side)) return false
   const providerId = runtimeOverrides.get(sessionId)?.providerId ?? side.launchInfo.runtimeProviderId ?? null
   if (providerId === requestedProviderId) return false
   sendMessage(ws, {
@@ -2710,6 +2752,9 @@ async function handlePlanApprovalWithRuntimeOverride(
   // so this automates the manual "respond → stop → switch model → continue"
   // flow. The interrupted turn may bill one partial request to the planning
   // model — same as the manual flow.
+  const explicitTargetMode = message.allowed
+    ? extractSessionModeUpdate(message.permissionUpdates)
+    : 'plan'
   await enqueueRuntimeTransition(sessionId, async () => {
     rejectedRuntimeConfigs.delete(sessionId)
     runtimeOverrides.set(sessionId, nextOverride)
@@ -2718,23 +2763,44 @@ async function handlePlanApprovalWithRuntimeOverride(
       (runtimeOverrideVersions.get(sessionId) ?? 0) + 1,
     )
     await persistSessionRuntimeConfig(sessionId, nextOverride)
-    const targetMode = message.allowed
-      ? extractSessionModeUpdate(message.permissionUpdates)
-      : 'plan'
-    if (targetMode) {
-      await persistSessionPermissionMode(sessionId, targetMode)
+    if (explicitTargetMode) {
+      await persistSessionPermissionMode(sessionId, explicitTargetMode)
     }
   })
 
+  // Register before sending the permission response and interrupt so any
+  // permission-mode status broadcast emitted by ExitPlanMode before the
+  // interrupted result is captured deterministically.
+  const turnSettled = waitForTurnResultOrTimeout(sessionId, 10_000)
   finalizePermissionResponse(ws, message)
   handleStopGeneration(ws)
   // Let the CLI write the interrupted result before the restart kills the
   // process. The timeout only bounds a wedged interrupt — the restart's own
   // stopSession is the hard guarantee.
-  await waitForTurnResultOrTimeout(sessionId, 10_000)
+  const { observedPermissionMode } = await turnSettled
 
   let restarted = false
   await enqueueRuntimeTransition(sessionId, async () => {
+    if (message.allowed && !explicitTargetMode) {
+      // Plain "Approve plan" carries no explicit setMode update; ExitPlanMode
+      // restores prePlanMode ?? 'default'. Persist the mode observed from the
+      // old CLI (or fall back to 'default' if interrupted before broadcast while
+      // metadata is still 'plan') so restart never relaunches in plan mode.
+      let postApprovalMode: PermissionMode | undefined =
+        observedPermissionMode && observedPermissionMode !== 'plan'
+          ? observedPermissionMode
+          : undefined
+      if (!postApprovalMode) {
+        const persistedMode = await getSessionPermissionMode(sessionId)
+        const liveMode = conversationService.getSessionPermissionMode(sessionId)
+        if (persistedMode === 'plan' || liveMode === 'plan') {
+          postApprovalMode = 'default'
+        }
+      }
+      if (postApprovalMode) {
+        await persistSessionPermissionMode(sessionId, postApprovalMode)
+      }
+    }
     restarted = await restartSessionWithRuntimeConfig(ws, sessionId)
   })
   if (!restarted) return
@@ -3005,27 +3071,43 @@ async function handleSetRuntimeConfig(
     const previous = currentSelection ? currentSelection.providerId : launch?.runtimeProviderId
     const selectingAntigravity = nextOverride.providerId === ANTIGRAVITY_PROVIDER_ID
     const changingAgent = selectingAntigravity !== (previous === ANTIGRAVITY_PROVIDER_ID)
-    const workspaceUnsupported = selectingAntigravity && (!launch || launch.agentProfile === 'lean' || launch.repository?.worktree || !sessionService.shouldPersistSession())
-    const lockedToAnotherAgent = changingAgent && (
+    const side = getSideChat(sessionId)
+    const isThemeDiy = isThemeDiySideChat(side)
+    const workspaceUnsupported = selectingAntigravity && (
+      !launch ||
+      launch.agentProfile === 'lean' ||
+      (!isThemeDiy && !sessionService.shouldPersistSession())
+    )
+    const isUnstartedStandaloneSideChat = Boolean(side && !side.started && !side.resumePath)
+    const lockedToAnotherAgent = !isThemeDiy && changingAgent && (
       conversationService.hasSession(sessionId) ||
       Boolean(launch?.nativeSessionId) ||
       (launch?.transcriptMessageCount ?? 0) > 0 ||
-      isSideChatId(sessionId)
+      (isSideChatId(sessionId) && !isUnstartedStandaloneSideChat)
     )
     if (workspaceUnsupported || lockedToAnotherAgent) {
       const detail = workspaceUnsupported
-        ? 'Antigravity requires a standard chat with history enabled in the original checkout.'
+        ? 'Antigravity requires a standard chat with history enabled.'
         : 'Start a new chat to switch between Antigravity and Claude Code.'
       rejectedRuntimeConfigs.set(sessionId, detail)
       sendMessage(ws, { type: 'error', message: detail, code: 'ANTIGRAVITY_UNSUPPORTED' })
       return
     }
-    const side = getSideChat(sessionId)
     if (side?.started) {
       const current = runtimeOverrides.get(sessionId)
       const provider = current?.providerId ?? side.launchInfo.runtimeProviderId ?? null
       if (provider === ANTIGRAVITY_PROVIDER_ID && nextOverride.providerId === ANTIGRAVITY_PROVIDER_ID) {
         if (!conversationService.hasSession(sessionId)) {
+          if (isThemeDiy) {
+            side.started = false
+            side.cliSessionId = crypto.randomUUID()
+            rejectedRuntimeConfigs.delete(sessionId)
+            runtimeOverrides.set(sessionId, nextOverride)
+            runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
+            await persistSessionRuntimeConfig(sessionId, nextOverride)
+            broadcastAppliedRuntimeConfig(sessionId)
+            return
+          }
           sendMessage(ws, { type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', message: 'A temporary side chat cannot restart without losing its history. Open a new side chat to change model or reasoning effort.' })
           return
         }
@@ -3052,7 +3134,27 @@ async function handleSetRuntimeConfig(
         return
       }
       const effort = current?.effort ?? side.launchInfo.effortLevel
-      if (!conversationService.hasSession(sessionId) || provider !== nextOverride.providerId || (nextOverride.effort !== undefined && nextOverride.effort !== effort) || (current?.openAIFastMode ?? side.launchInfo.openAIFastMode ?? false) !== (nextOverride.openAIFastMode ?? false)) {
+      const needsRestart = !conversationService.hasSession(sessionId) ||
+        provider !== nextOverride.providerId ||
+        (nextOverride.effort !== undefined && nextOverride.effort !== effort) ||
+        (current?.openAIFastMode ?? side.launchInfo.openAIFastMode ?? false) !== (nextOverride.openAIFastMode ?? false)
+      if (needsRestart) {
+        if (isThemeDiy) {
+          // Theme DIY state lives in ThemeService on the server, so switching between
+          // Antigravity and CC-Haha models (or changing provider/effort) can cleanly
+          // recycle the underlying subprocess while keeping the live theme draft intact.
+          await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+          conversationService.clearOutputCallbacks(sessionId)
+          clearPrewarmState(sessionId)
+          side.started = false
+          side.cliSessionId = crypto.randomUUID()
+          rejectedRuntimeConfigs.delete(sessionId)
+          runtimeOverrides.set(sessionId, nextOverride)
+          runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
+          await persistSessionRuntimeConfig(sessionId, nextOverride)
+          broadcastAppliedRuntimeConfig(sessionId)
+          return
+        }
         sendMessage(ws, { type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', message: 'A temporary side chat cannot restart without losing its history. Open a new side chat to change provider or reasoning effort.' })
         return
       }
@@ -3143,6 +3245,16 @@ async function handleSetRuntimeConfig(
         const sameFast = (liveRuntime?.openAIFastMode ?? false) === (nextOverride.openAIFastMode ?? false)
         if (sameProvider && sameEffort && sameFast && nextOverride.providerId !== ANTIGRAVITY_PROVIDER_ID) {
           await conversationService.setModel(sessionId, nextOverride.modelId)
+          broadcastAppliedRuntimeConfig(sessionId)
+          return
+        }
+        if (isThemeDiy && side) {
+          await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+          conversationService.clearOutputCallbacks(sessionId)
+          clearPrewarmState(sessionId)
+          side.started = false
+          side.cliSessionId = crypto.randomUUID()
+          await persistSessionRuntimeConfig(sessionId, nextOverride)
           broadcastAppliedRuntimeConfig(sessionId)
           return
         }
@@ -3261,6 +3373,12 @@ async function persistSessionPermissionMode(
   mode: string,
   knownWorkDir?: string | null,
 ): Promise<boolean> {
+  const side = getSideChat(sessionId)
+  if (side) {
+    side.launchInfo.permissionMode = mode
+    return true
+  }
+
   const workDir =
     knownWorkDir ||
     conversationService.getSessionWorkDir(sessionId) ||
@@ -3279,6 +3397,26 @@ async function persistSessionRuntimeConfig(
   sessionId: string,
   runtime: RuntimeOverride,
 ): Promise<void> {
+  const side = getSideChat(sessionId)
+  if (side) {
+    side.launchInfo.runtimeProviderId = runtime.providerId
+    side.launchInfo.runtimeModelId = runtime.modelId
+    if (runtime.effort) {
+      side.launchInfo.effortLevel = runtime.effort
+    } else {
+      delete side.launchInfo.effortLevel
+    }
+    side.launchInfo.openAIFastMode = isOpenAIOfficialProviderId(runtime.providerId) && runtime.openAIFastMode === true
+    if (
+      runtime.providerId === ANTIGRAVITY_PROVIDER_ID &&
+      side.launchInfo.permissionMode &&
+      !isAntigravitySupportedPermissionMode(side.launchInfo.permissionMode)
+    ) {
+      side.launchInfo.permissionMode = 'bypassPermissions'
+    }
+    return
+  }
+
   const workDir =
     conversationService.getSessionWorkDir(sessionId) ||
     await sessionService.getSessionWorkDir(sessionId).catch(() => null)
@@ -3348,6 +3486,12 @@ async function restartSessionWithRuntimeConfig(
     runtimeExitFailedSessions.delete(sessionId)
 
     broadcastAppliedRuntimeConfig(sessionId)
+    if (isPermissionMode(runtimeSettings.permissionMode)) {
+      sendToSession(sessionId, {
+        type: 'permission_mode_changed',
+        mode: runtimeSettings.permissionMode,
+      })
+    }
     sendMessage(ws, { type: 'status', state: 'idle' })
     console.log(`[WS] Restarted CLI for ${sessionId} with runtime override`)
     return true
@@ -4307,7 +4451,7 @@ function triggerTitleGeneration(
 
   // Generate polished titles after assistant output completes on turn 1 and 3.
   if (count !== 1 && count !== 3) return
-  // ACP 回合保留本地派生的标题，不调用 Claude Code 的模型路由。
+  // ACP 回合的 AI 标题由 Antigravity CLI 通过 session_info_update 异步推送，不调用 Claude Code 的模型路由。
   if (conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID) return
   const key = `complete:${count}`
   if (state.startedGenerationKeys.has(key)) return
@@ -4350,6 +4494,68 @@ async function getResponseLanguageSetting(): Promise<string | undefined> {
   return typeof userSettings.language === 'string'
     ? userSettings.language
     : undefined
+}
+
+async function readSessionTitleMetadataWithRetry(
+  sessionId: string,
+): Promise<{ customTitle: string | null; goalTitle: string | null; aiTitle: string | null }> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await sessionService.getSessionTitleMetadata(sessionId)
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === 'HISTORY_CHANGED')) throw error
+      const delayMs = TITLE_STATE_HISTORY_RETRY_DELAYS_MS[attempt]
+      if (delayMs === undefined) {
+        return { customTitle: null, goalTitle: null, aiTitle: null }
+      }
+      await new Promise(resolve => setTimeout(resolve, delayMs))
+    }
+  }
+}
+
+function applyAntigravitySessionTitle(sessionId: string, title: string): void {
+  if (!title || migrationMaintenance.isActive || sessionClearInProgress.has(sessionId)) return
+  const state = sessionTitleState.get(sessionId)
+  if (state?.hasCustomTitle) return
+
+  const persist = (state ? state.persistTitleSource : true) && sessionService.shouldPersistSession()
+  const transcriptEpoch = sessionTranscriptEpochs.get(sessionId) ?? 0
+  const syncToken = Symbol('antigravity-title-sync')
+  antigravityTitleSyncSeq.set(sessionId, syncToken)
+
+  void migrationMaintenance.track((async () => {
+    try {
+      const titleMeta = await readSessionTitleMetadataWithRetry(sessionId)
+      if (antigravityTitleSyncSeq.get(sessionId) !== syncToken) return
+      if (migrationMaintenance.isActive || sessionClearInProgress.has(sessionId)) return
+      if ((sessionTranscriptEpochs.get(sessionId) ?? 0) !== transcriptEpoch) return
+      if (titleMeta.customTitle) {
+        const latestState = sessionTitleState.get(sessionId)
+        if (latestState) latestState.hasCustomTitle = true
+        return
+      }
+      if (titleMeta.goalTitle) return
+      if (persist && titleMeta.aiTitle === title) return
+
+      const effectivePersist =
+        persist &&
+        (sessionTitleState.get(sessionId)?.persistTitleSource ?? true) &&
+        sessionService.shouldPersistSession()
+      const saved = await saveAiTitle(sessionId, title, effectivePersist)
+      if (antigravityTitleSyncSeq.get(sessionId) !== syncToken) return
+      if (migrationMaintenance.isActive || sessionClearInProgress.has(sessionId)) return
+      if ((sessionTranscriptEpochs.get(sessionId) ?? 0) !== transcriptEpoch) return
+      if (!saved) {
+        const latestState = sessionTitleState.get(sessionId)
+        if (latestState) latestState.hasCustomTitle = true
+        return
+      }
+      if (conversationService.getSessionRuntimeSelection(sessionId)?.providerId !== ANTIGRAVITY_PROVIDER_ID) return
+      sendToSession(sessionId, { type: 'session_title_updated', sessionId, title })
+    } catch (err) {
+      console.error(`[Title] Failed to sync Antigravity title for ${sessionId}:`, err)
+    }
+  })())
 }
 
 function sendSessionTitleUpdated(
@@ -4602,6 +4808,7 @@ function cleanupSessionRuntimeState(
   cleanupStreamState(sessionId)
   sessionSlashCommands.delete(sessionId)
   sessionTitleState.delete(sessionId)
+  antigravityTitleSyncSeq.delete(sessionId)
   runtimeOverrides.delete(sessionId)
   strictCollaborationRuntimeSessions.delete(sessionId)
   rejectedRuntimeConfigs.delete(sessionId)
@@ -4801,6 +5008,17 @@ async function ensureCliSessionStarted(
     console.log(`[WS] Starting CLI for ${sessionId} due to ${reason}`)
     await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
     const initMessage = conversationService.getSessionInitMessage(sessionId)
+    if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
+      sendToSession(sessionId, {
+        type: 'system_notification',
+        subtype: 'init',
+        message: `Model: ${initMessage.model || 'unknown'}`,
+        data: {
+          model: initMessage.model,
+          cwd: initMessage.cwd,
+        },
+      })
+    }
     if (initMessage?.slash_commands && Array.isArray(initMessage.slash_commands) && initMessage.slash_commands.length > 0) {
       updateSessionSlashCommands(sessionId, initMessage.slash_commands)
     }
@@ -4868,6 +5086,18 @@ export async function ensureCliSessionStartedForControl(
       sdkUrl.toString(),
       { ...runtimeSettings, resumeInterruptedTurn: false },
     )
+    const initMessage = conversationService.getSessionInitMessage(sessionId)
+    if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
+      sendToSession(sessionId, {
+        type: 'system_notification',
+        subtype: 'init',
+        message: `Model: ${initMessage.model || 'unknown'}`,
+        data: {
+          model: initMessage.model,
+          cwd: initMessage.cwd,
+        },
+      })
+    }
     bindSessionTurnObserver(sessionId)
     // Clients may already be watching a cold session. Attach them before
     // resuming workers, whose tool permission requests arrive on the lead.
@@ -6352,6 +6582,10 @@ function shouldSuppressCliOutputDuringStop(
 ): boolean {
   if (taskLifecycle !== null) return false
   if (isGoalClearedCliMessage(cliMsg)) return false
+  // Permission mode broadcasts (e.g. ExitPlanMode restoring prePlanMode right
+  // before a cross-provider restart interrupt) are authoritative session state,
+  // not stopped-turn foreground chat output.
+  if (getCliPermissionModeBroadcast(cliMsg) !== null) return false
   // Team workers have independent SDK tokens and Stop revokes their prompt
   // rights before exit. A newly resumed worker can request approval while the
   // lead's stopped-turn fence is still protecting the lead's own old output.
@@ -6908,6 +7142,10 @@ conversationService.onRuntimeConfigUpdated((sessionId, selection) => {
   broadcastAppliedRuntimeConfig(sessionId)
 })
 
+conversationService.onSessionTitleUpdated((sessionId, title) => {
+  applyAntigravitySessionTitle(sessionId, title)
+})
+
 function normalizeSessionSlashCommand(command: unknown): SessionSlashCommand | null {
   if (typeof command === 'string') {
     return command.trim() ? { name: command, description: '' } : null
@@ -6977,6 +7215,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   activePetClient = null
   clientOutputCallbacks.clear()
   taskNotificationPersistence.clear()
+  antigravityTitleSyncSeq.clear()
   sessionTranscriptEpochs.clear()
   sessionCleanupTimers.clear()
   startupDeferredDisconnectCleanups.clear()

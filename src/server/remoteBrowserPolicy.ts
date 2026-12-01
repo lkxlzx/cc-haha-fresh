@@ -1,8 +1,15 @@
 import type { RequestCompatibility, SavedProvider } from './types/provider.js'
+import type { H5RequestKind } from './h5AccessPolicy.js'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '../shared/autoQuestionSettings.js'
 import { ANTIGRAVITY_PROVIDER_ID } from './services/antigravityAcp.js'
 
-export type ApiRequestContext = { remoteBrowser?: boolean; remoteDeviceId?: string; remoteDeviceExpiresAt?: number }
+export type ApiRequestContext = {
+  remoteBrowser?: boolean
+  requestKind?: H5RequestKind
+  remoteDeviceId?: string
+  remoteDeviceExpiresAt?: number
+  serverPort?: number
+}
 // `nextPromptSuggestionsEnabled` is readable so a remote desktop-class browser,
 // which asks for suggestions on its session socket, also renders them; turning
 // on the extra per-turn request stays a desktop-only decision.
@@ -11,7 +18,7 @@ const WRITE_SETTINGS = new Set(['language', 'chatSendBehavior', 'alwaysThinkingE
 const REMOTE_BROWSER_USE_WRITE_KEYS = new Set(['enabled', 'preferredTarget', 'consentAcceptedAt'])
 const REMOTE_BROWSER_USE_TARGETS = new Set(['auto', 'workspace', 'chrome'])
 const REMOTE_BROWSER_USE_PUBLIC_KEYS = ['enabled', 'preferredTarget', 'consentAcceptedAt', 'updatedAt'] as const
-const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'test', 'models', 'presets', 'auth-status', 'official', 'reorder'])
+const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'test', 'models', 'presets', 'auth-status', 'official', 'reorder', 'import'])
 const REMOTE_COMPATIBILITY_KEYS = new Set(['maxOutputTokens', 'outputTokenLimit', 'outputTokenField', 'serviceTier', 'sampling', 'reasoning', 'parallelTools', 'structuredOutput'])
 
 /** The browser replaces the fields it can edit, while hidden extensions stay on the desktop. */
@@ -25,7 +32,12 @@ export function replaceRemoteCompatibility(current: RequestCompatibility | undef
 export function remoteProviderRouteAllowed(parts: string[], method: string): boolean {
   const id = parts[2]
   if (!id) return method === 'GET' || method === 'POST'
-  if (id === ANTIGRAVITY_PROVIDER_ID) return parts.length === 4 && parts[3] === 'discover' && method === 'POST'
+  if (id === ANTIGRAVITY_PROVIDER_ID) {
+    if (parts.length !== 4) return false
+    if (parts[3] === 'discover') return method === 'POST'
+    if (parts[3] === 'update-check') return method === 'GET'
+    return false
+  }
   if (parts.length === 3) {
     if (['presets', 'auth-status'].includes(id)) return method === 'GET'
     if (id === 'official') return method === 'POST'

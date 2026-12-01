@@ -4,6 +4,7 @@ import { ScheduledTaskCard } from '@/components/tasks/ScheduledTaskCard'
 import { ScheduledTaskTrigger } from '@/components/tasks/ScheduledTaskTrigger'
 import { parseScheduledTaskResult } from '@/lib/scheduledTask'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
 import { ConversationImageGalleryContext } from '@/components/chat/conversationImageGallery'
 import { resolveConversationImages } from '@/components/chat/conversationImages'
 import { isImageGenerationToolName } from '@/components/chat/imageGenerationTools'
@@ -1620,6 +1621,8 @@ type MessageListProps = {
    * lives behind. Defaults to the card's own ids.
    */
   resolveAgentActivityTarget?: ResolveAgentActivityTarget
+  /** Render non-teammate `user_text` bubbles as Markdown (used for SubAgent task prompts). */
+  renderUserPromptsAsMarkdown?: boolean
 }
 
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48
@@ -2436,6 +2439,7 @@ export function MessageList({
   decisionsInComposer = false,
   onOpenAgentRun,
   resolveAgentActivityTarget,
+  renderUserPromptsAsMarkdown = false,
 }: MessageListProps = {}) {
   const activeTabId = useTabStore((s) => s.activeTabId)
   const resolvedSessionId = sessionId ?? activeTabId
@@ -3122,16 +3126,23 @@ export function MessageList({
       ? checkpointResult.cards
       : rebindTurnChangeCards(checkpointResult.cards, messages)
   }, [canRetainTurnCards, checkpointResult, completedTurnTargets, messages, resolvedSessionId, turnTargetsCurrent])
-  const getConversationImages = useCallback(() => resolvedSessionId ? resolveConversationImages(
-    useChatStore.getState().sessions[resolvedSessionId]?.messages ?? EMPTY_MESSAGES,
-    {
-      sessionId: resolvedSessionId,
-      baseUrl: getServerBaseUrl(),
-      workDir: useWorkspaceContentStore.getState().statusBySession[resolvedSessionId]?.workDir,
-      imageLabel: t('assistantOutputs.kind.image'),
-      changedFilesByTurnId: new Map(turnChangeCards.map((card) => [card.target.messageId, card.checkpoint.code.filesChanged])),
-    },
-  ) : [], [resolvedSessionId, t, turnChangeCards])
+  const getConversationImages = useCallback(() => {
+    if (!resolvedSessionId) return []
+    const workspaceSessionId = resolveWorkspaceSessionId(resolvedSessionId)
+    const statusBySession = useWorkspaceContentStore.getState().statusBySession
+    return resolveConversationImages(
+      useChatStore.getState().sessions[resolvedSessionId]?.messages ?? EMPTY_MESSAGES,
+      {
+        sessionId: workspaceSessionId,
+        baseUrl: getServerBaseUrl(),
+        workDir: statusBySession[workspaceSessionId]?.workDir
+          ?? statusBySession[resolvedSessionId]?.workDir
+          ?? getSideChatWorkDir(resolvedSessionId),
+        imageLabel: t('assistantOutputs.kind.image'),
+        changedFilesByTurnId: new Map(turnChangeCards.map((card) => [card.target.messageId, card.checkpoint.code.filesChanged])),
+      },
+    )
+  }, [resolvedSessionId, t, turnChangeCards])
   const turnCardsByRenderIndex = useMemo(
     () => buildTurnCardInsertionMap(renderItems, turnChangeCards),
     [renderItems, turnChangeCards],
@@ -4167,6 +4178,7 @@ export function MessageList({
               }
               supersededAskUserQuestionIds={supersededAskUserQuestionIds}
               decisionsInComposer={decisionsInComposer}
+              renderUserPromptsAsMarkdown={renderUserPromptsAsMarkdown}
               navigationHighlighted={
                 item.message.type === 'tool_use' &&
                 navigationToolUseIdFor(item) === item.message.toolUseId
@@ -4472,6 +4484,7 @@ export const MessageBlock = memo(function MessageBlock({
   consecutiveUserAfter = false,
   supersededAskUserQuestionIds,
   decisionsInComposer = false,
+  renderUserPromptsAsMarkdown = false,
   navigationHighlighted = false,
 }: {
   sessionId?: string | null
@@ -4496,6 +4509,7 @@ export const MessageBlock = memo(function MessageBlock({
   consecutiveUserAfter?: boolean
   supersededAskUserQuestionIds?: ReadonlySet<string>
   decisionsInComposer?: boolean
+  renderUserPromptsAsMarkdown?: boolean
   /** A "locate in chat" jump landed on this tool call. */
   navigationHighlighted?: boolean
 }) {
@@ -4539,6 +4553,7 @@ export const MessageBlock = memo(function MessageBlock({
             teammateAccent={teammateVisual?.accent}
             consecutiveBefore={consecutiveUserBefore}
             consecutiveAfter={consecutiveUserAfter}
+            renderMarkdown={renderUserPromptsAsMarkdown}
           />
         </SelectableChatMessage>
       )

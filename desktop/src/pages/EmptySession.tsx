@@ -6,6 +6,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { ArrowUp, Cpu, Feather, Plus, ShieldCheck } from 'lucide-react'
 import { BrandSeal } from '@/components/composite/BrandSeal'
+import { ThemeHeroMascot } from '@/features/themeDiy/ThemeVisualBackdrop'
+import { useAppliedCustomThemeVisuals } from '@/features/themeDiy/themeVisualAssets'
 import { ModelBrandIcon } from '@/components/composite/ModelBrandIcon'
 import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
@@ -415,7 +417,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           runtimeStore.setSelection(DRAFT_RUNTIME_SELECTION_KEY, nextSelection)
         }
       }
-      if (useWorktree) setUseWorktree(false)
       if (selectedAgentProfile === 'lean') setAgentProfile('standard')
       if (antigravity?.status === 'unchecked' && typeof providersApi.discoverAntigravity === 'function') {
         void discoverAntigravity().catch(() => {})
@@ -427,7 +428,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         runtimeStore.clearSelection(DRAFT_RUNTIME_SELECTION_KEY)
       }
     }
-  }, [antigravity, discoverAntigravity, isAntigravity, selectedAgentProfile, useWorktree])
+  }, [antigravity, discoverAntigravity, isAntigravity, selectedAgentProfile])
   const referenceProviderId = mentionProviderId(draftRuntimeSelection)
   const referenceContext = `${workDir}\0${referenceProviderId ?? ''}\0${agentProfile}`
   const referenceCurrent = referenceState?.context === referenceContext ? referenceState : null
@@ -899,7 +900,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         workDir || undefined,
         {
           ...(launchBranch
-            ? { repository: { branch: launchBranch, worktree: isAntigravity ? false : useWorktree } }
+            ? { repository: { branch: launchBranch, worktree: useWorktree } }
             : {}),
           permissionMode: draftPermissionMode,
           ...(isLean && !isAntigravity ? { agentProfile } : {}),
@@ -1634,12 +1635,26 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     })
   }
 
+  const appliedThemeVisuals = useAppliedCustomThemeVisuals()
+  const hasHeroMascot = Boolean(
+    appliedThemeVisuals?.mascot &&
+    (appliedThemeVisuals.mascot.placement === undefined ||
+      appliedThemeVisuals.mascot.placement === 'hero' ||
+      appliedThemeVisuals.mascot.placement === 'both'),
+  )
   const heroBlock = (
     <div
       data-testid="empty-session-hero"
       className={`flex flex-col items-center gap-2.5 text-center ${isMobileComposer ? 'max-w-[300px]' : 'mb-7 max-w-[600px]'}`}
     >
-      <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      {hasHeroMascot ? (
+        <ThemeHeroMascot
+          compact={isMobileComposer}
+          fallback={<BrandSeal size={isMobileComposer ? 'md' : 'lg'} />}
+        />
+      ) : (
+        <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      )}
       <h1
         className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${
           isMobileComposer ? 'text-[22px]' : 'text-[26px]'
@@ -1935,7 +1950,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
-              worktreeSupported={!isAntigravity}
               disabled={isSubmitting}
               visible={visible}
               placement="toolbar"
@@ -1965,7 +1979,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
-              worktreeSupported={!isAntigravity}
               disabled={isSubmitting}
               visible={visible}
             />

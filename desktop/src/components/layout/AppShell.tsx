@@ -1,4 +1,7 @@
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
+import { ThemeDiyStudioHost } from '@/features/themeDiy/ThemeDiyStudioHost'
+import { ThemeVisualBackdrop } from '@/features/themeDiy/ThemeVisualBackdrop'
+import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { useCallback, useEffect, useState } from 'react'
 import { Sidebar } from './Sidebar'
@@ -32,6 +35,7 @@ import { WorkspaceHeaderProvider } from './WorkspaceHeaderContext'
 import { StartupErrorView } from './StartupErrorView'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { useChatStore } from '../../stores/chatStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useUsageSummaryStore } from '../../stores/usageSummaryStore'
@@ -56,6 +60,7 @@ export function AppShell() {
   const [startupError, setStartupError] = useState<string | null>(null)
   const [h5StartupError, setH5StartupError] = useState<H5ConnectionRequiredError | null>(null)
   const [bootstrapNonce, setBootstrapNonce] = useState(0)
+  const switchGeneration = useServerConnectionStore((s) => s.switchGeneration)
   const [desktopUiPreferencesRequest, setDesktopUiPreferencesRequest] = useState<
     Promise<DesktopUiPreferencesResponse> | null
   >(null)
@@ -127,7 +132,13 @@ export function AppShell() {
       }
 
       try {
+        if (desktopRuntime) {
+          await useServerConnectionStore.getState().hydrateFromHost()
+        }
         await initializeDesktopServerUrl()
+        if (desktopRuntime) {
+          void useServerConnectionStore.getState().refreshServerStatus()
+        }
         await fetchSettings()
         if (cancelled) return
 
@@ -159,6 +170,7 @@ export function AppShell() {
           .catch(() => undefined)
 
         setReady(true)
+        void useCustomThemeStore.getState().loadThemes().catch(() => undefined)
 
         void (async () => {
           await useTabStore.getState().restoreTabs()
@@ -175,7 +187,14 @@ export function AppShell() {
             setH5StartupError(error)
             setStartupError(null)
           } else {
-            setStartupError(error instanceof Error ? error.message : String(error))
+            const message = error instanceof Error ? error.message : String(error)
+            if (desktopRuntime) {
+              useServerConnectionStore.setState({
+                connectionStatus: 'error',
+                lastError: message,
+              })
+            }
+            setStartupError(message)
             setH5StartupError(null)
           }
           setReady(false)
@@ -188,7 +207,7 @@ export function AppShell() {
     return () => {
       cancelled = true
     }
-  }, [bootstrapNonce, fetchSettings, desktopRuntime])
+  }, [bootstrapNonce, fetchSettings, desktopRuntime, switchGeneration])
 
   // Listen for macOS native menu navigation events (About / Settings)
   useEffect(() => {
@@ -306,7 +325,7 @@ export function AppShell() {
   }
 
   if (shellLayout !== 'desktop') {
-    return <><MobileShell layout={shellLayout} preferencesRequest={desktopUiPreferencesRequest} /><TaskEditorHost /></>
+    return <><MobileShell layout={shellLayout} preferencesRequest={desktopUiPreferencesRequest} /><TaskEditorHost /><ThemeDiyStudioHost /></>
   }
 
   return (
@@ -327,6 +346,7 @@ export function AppShell() {
           data-testid="sidebar-glass-backdrop"
           className="v6c-sidebar-glass pointer-events-none absolute inset-0"
         />
+        <ThemeVisualBackdrop surface="sidebar" />
         <Sidebar
           desktopUiPreferencesRequest={desktopUiPreferencesRequest}
           onDesktopUiPreferencesConsumed={consumeDesktopUiPreferencesRequest}
@@ -346,20 +366,24 @@ export function AppShell() {
         id="content-area"
         data-sidebar-state={sidebarOpen ? 'open' : 'closed'}
         data-canvas-inset="false"
-        className={`min-w-0 flex-1 flex flex-col overflow-hidden v6c-main-canvas ${
+        className={`relative min-w-0 flex-1 flex flex-col overflow-hidden v6c-main-canvas ${
           isWorkspaceFullscreen
             ? ''
             : 'border-l border-[var(--color-border)]'
         }`}
       >
-        <WorkspaceHeaderProvider>
-          <TabBar />
-          <ContentRouter />
-        </WorkspaceHeaderProvider>
+        <ThemeVisualBackdrop surface="canvas" hideCornerMascot={!isActiveChatTab && activeTab?.type !== 'settings'} />
+        <div className="relative z-[3] flex min-h-0 flex-1 flex-col overflow-hidden">
+          <WorkspaceHeaderProvider>
+            <TabBar />
+            <ContentRouter />
+          </WorkspaceHeaderProvider>
+        </div>
       </main>
       <ToastContainer />
       <UpdateChecker />
       <TaskEditorHost />
+      <ThemeDiyStudioHost />
     </div>
   )
 }
