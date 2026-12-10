@@ -13,7 +13,7 @@ export type ApiRequestContext = {
 // `nextPromptSuggestionsEnabled` is readable so a remote desktop-class browser,
 // which asks for suggestions on its session socket, also renders them; turning
 // on the extra per-turn request stays a desktop-only decision.
-const READ_SETTINGS = ['agentTeamsEnabled', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'nextPromptSuggestionsEnabled', 'autoDreamEnabled', 'skipAutoPermissionPrompt', 'chatSendBehavior', 'outputStyle', 'skipWebFetchPreflight', 'language', 'maxOutputTokensEscalationMode']
+const READ_SETTINGS = ['agentTeamsEnabled', 'agentTeamsDefaultForNewSessions', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'nextPromptSuggestionsEnabled', 'autoDreamEnabled', 'skipAutoPermissionPrompt', 'chatSendBehavior', 'outputStyle', 'skipWebFetchPreflight', 'language', 'maxOutputTokensEscalationMode']
 const WRITE_SETTINGS = new Set(['language', 'chatSendBehavior', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'outputStyle', 'autoQuestion'])
 const REMOTE_BROWSER_USE_WRITE_KEYS = new Set(['enabled', 'preferredTarget', 'consentAcceptedAt'])
 const REMOTE_BROWSER_USE_TARGETS = new Set(['auto', 'workspace', 'chrome'])
@@ -100,7 +100,7 @@ export function validateRemoteSettingsPatch(input: Record<string, unknown>): boo
 export function projectRemoteProvider(provider: SavedProvider) {
   const publicKeys = [
     'id', 'presetId', 'name', 'authStrategy', 'baseUrl', 'apiFormat', 'runtimeKind', 'models',
-    'model1mSupport', 'autoCompactWindow', 'modelContextWindows', 'toolSearchEnabled',
+    'model1mSupport', 'autoCompactWindow', 'autoCompactPercent', 'modelContextWindows', 'toolSearchEnabled',
     'disableExperimentalBetas', 'supportsNestedToolResultMedia', 'notes',
   ] as const
   return {

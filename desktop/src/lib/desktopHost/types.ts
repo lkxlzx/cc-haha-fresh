@@ -828,6 +828,8 @@ export type DesktopHost = {
   }
   files: {
     getPathForFile(file: File): string
+    /** Reads a local image and returns a small data-URL thumbnail, or null. */
+    readImagePreview(filePath: string): Promise<string | null>
   }
   events: {
     listen<T>(eventName: string, handler: (payload: T) => void): Promise<DesktopHostUnlisten>
@@ -838,6 +840,7 @@ export type DesktopHost = {
   shell: {
     open(target: string): Promise<void>
     openPath(path: string): Promise<void>
+    showItemInFolder(path: string): Promise<void>
   }
   pets: {
     list(): Promise<DesktopPetListResult>
