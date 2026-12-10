@@ -77,6 +77,7 @@ export type UIAttachment = {
   name: string
   path?: string
   data?: string
+  previewUrl?: string
   mimeType?: string
   isDirectory?: boolean
   lineStart?: number
@@ -122,6 +123,8 @@ export type ServerMessage =
       subagentName?: string
       supportsAllowAlways?: boolean
       allowAlwaysLabel?: string
+      /** Server epoch milliseconds; null cancels a previously announced automatic-answer timer. */
+      autoAnswerDeadline?: number | null
     }
   | {
       type: 'computer_use_permission_request'

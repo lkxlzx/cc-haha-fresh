@@ -1,4 +1,5 @@
 import { PublicAccessManager, readPublicAccessControlResponse } from './services/publicAccess'
+import { createAttachmentPreviewDataUrl } from './services/attachmentPreview'
 import { HostTunnelManager } from './services/hostTunnel'
 import { createPublicAccessDiagnosticWriter } from './services/publicAccessDiagnostics'
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
@@ -43,7 +44,7 @@ import { areStorageWritesFrozen, setStorageWritesFrozen } from './services/stora
 import { resolveRelocatedAttachmentPath } from '../../src/utils/storageRelocations'
 import { appendHostDiagnostic, electronHostDiagnosticsFile, sanitizeHostDiagnostic } from './services/sidecarManager'
 import { openDialog, saveDialog } from './services/dialogs'
-import { openExternalUrl, openSystemPath, openSystemSettingsUrl } from './services/shell'
+import { openExternalUrl, openSystemPath, openSystemSettingsUrl, showSystemItemInFolder } from './services/shell'
 import {
   notificationPermissionState,
   requestNotificationPermission,
@@ -407,8 +408,12 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
   const policy = options.localSidecarPolicy ?? 'auto'
 
   if (targetId === LOCAL_SERVER_PROFILE_ID) {
-    const serverUrl = await getServerRuntime().getServerUrl()
+    // Persist the switch back to Local before awaiting sidecar startup so the
+    // user is never trapped on an unreachable remote profile if they reload or
+    // the local sidecar takes a moment to boot.
     manager.setActiveProfileId(LOCAL_SERVER_PROFILE_ID)
+    broadcastServerProfileChanged()
+    const serverUrl = await getServerRuntime().getServerUrl()
     const state = manager.getState(true)
     broadcastServerProfileChanged()
     return {
@@ -1027,6 +1032,9 @@ function registerHandler<T>(
     if (channel.startsWith('desktop:local-sync:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Local config sync requires the main desktop frame')
     }
+    if (channel.startsWith('desktop:files:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('File previews require the main desktop frame')
+    }
     if (
       petWindowController?.owns(senderWindow) &&
       !isElectronIpcChannelAllowedForPetWindow(channel)
@@ -1181,6 +1189,8 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, (_event, payload) =>
     getHostTunnelManager().setKeepAwake(payload as boolean))
   registerHandler(ELECTRON_IPC_CHANNELS.appGetVersion, () => app.getVersion())
+  registerHandler(ELECTRON_IPC_CHANNELS.filesReadImagePreview, (_event, payload) =>
+    createAttachmentPreviewDataUrl(payload as string))
   registerHandler(ELECTRON_IPC_CHANNELS.powerGetIdleActionState, async () => (await getIdlePowerService()).getState())
   registerHandler(ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, async (_event, payload) => (await getIdlePowerService()).configure(payload as IdlePowerSettings))
   registerHandler(ELECTRON_IPC_CHANNELS.powerCancelIdleAction, async () => { (await getIdlePowerService()).cancel() })
@@ -1255,6 +1265,7 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardWriteText, (_event, payload) => clipboard.writeText(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpen, (_event, payload) => openExternalUrl(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpenPath, (_event, payload) => openSystemPath(resolveRelocatedAttachmentPath(String(payload))))
+  registerHandler(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, (_event, payload) => showSystemItemInFolder(resolveRelocatedAttachmentPath(String(payload))))
   registerHandler(ELECTRON_IPC_CHANNELS.petsList, () => listCustomPets())
   registerHandler(ELECTRON_IPC_CHANNELS.petsCreateFromImage, async (event, payload) => {
     const input = payload as {
