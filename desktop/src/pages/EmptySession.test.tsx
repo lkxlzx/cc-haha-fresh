@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   getRepositoryContext: vi.fn(),
   getMessages: vi.fn(),
   getSlashCommands: vi.fn(),
+  optimizeDraftPrompt: vi.fn(),
+  cancelOptimizeDraftPrompt: vi.fn().mockResolvedValue({ requestId: 'req', cancelled: true }),
   listSkills: vi.fn(),
   listSkillCommands: vi.fn(),
   listAgents: vi.fn(),
@@ -62,6 +64,8 @@ vi.mock('../api/sessions', () => ({
     getRepositoryContext: mocks.getRepositoryContext,
     getMessages: mocks.getMessages,
     getSlashCommands: mocks.getSlashCommands,
+    optimizeDraftPrompt: mocks.optimizeDraftPrompt,
+    cancelOptimizeDraftPrompt: mocks.cancelOptimizeDraftPrompt,
   },
 }))
 
@@ -2605,6 +2609,63 @@ describe('EmptySession', () => {
       })
     })
 
+    it('carries automatic and explicit launch branch state onto the materialized empty session', async () => {
+      mocks.getRepositoryContext.mockResolvedValue(okRepositoryContext({
+        currentBranch: 'main',
+        branches: [
+          {
+            name: 'main',
+            current: true,
+            local: true,
+            remote: false,
+            checkedOut: true,
+            worktreePath: '/workspace/project',
+          },
+          {
+            name: 'feature-x',
+            current: false,
+            local: true,
+            remote: false,
+            checkedOut: false,
+          },
+        ],
+      }))
+      mocks.createSession.mockResolvedValueOnce({ sessionId: 'auto-branch-session' })
+      useUIStore.getState().startNewSessionDraft('/workspace/project')
+      const autoDraft = useUIStore.getState().newSessionDraft!
+      const { unmount } = render(<EmptySession draftRevision={autoDraft.revision} initialWorkDir="/workspace/project" />)
+      expect(await screen.findByRole('button', { name: 'Location: project / main' })).toBeInTheDocument()
+
+      act(() => useUIStore.getState().requestDraftWorkspace('toggle-side'))
+      await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(1))
+      expect(useChatStore.getState().sessions['auto-branch-session']?.repositoryLaunchDraft).toEqual({
+        workDir: '/workspace/project',
+        branch: 'main',
+        useWorktree: false,
+        branchAutomatic: true,
+      })
+      unmount()
+
+      mocks.createSession.mockResolvedValueOnce({ sessionId: 'explicit-branch-session' })
+      useUIStore.getState().startNewSessionDraft('/workspace/project')
+      const explicitDraft = useUIStore.getState().newSessionDraft!
+      render(<EmptySession draftRevision={explicitDraft.revision} initialWorkDir="/workspace/project" />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Location: project / main' }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Branch/ }))
+      fireEvent.click(await screen.findByRole('option', { name: /feature-x/ }))
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(await screen.findByRole('button', { name: 'Location: project / feature-x' })).toBeInTheDocument()
+
+      act(() => useUIStore.getState().requestDraftWorkspace('toggle-side'))
+      await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(2))
+      expect(useChatStore.getState().sessions['explicit-branch-session']?.repositoryLaunchDraft).toEqual({
+        workDir: '/workspace/project',
+        branch: 'feature-x',
+        useWorktree: false,
+        branchAutomatic: false,
+      })
+    })
+
     it('completes workspace setup in the background after the user switches tabs', async () => {
       let complete!: (value: { sessionId: string }) => void
       mocks.createSession.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve }))
@@ -3004,14 +3065,16 @@ describe('EmptySession', () => {
       await screen.findByRole('button', { name: 'Transcribing…' })
     }
 
-    it('puts the microphone between the model picker and the send button', () => {
+    it('puts the microphone between the model picker and prompt optimization before the send button', () => {
       render(<EmptySession />)
 
       const model = screen.getByTestId('model-selector')
       const voice = screen.getByTestId('voice-input')
+      const optimize = screen.getByTestId('prompt-optimize')
       const run = screen.getByRole('button', { name: 'Run' })
       expect(model.nextElementSibling).toBe(voice)
-      expect(voice.nextElementSibling).toBe(run)
+      expect(voice.nextElementSibling).toBe(optimize)
+      expect(optimize.nextElementSibling).toBe(run)
     })
 
     it('keeps the microphone right after the model picker when the lean mode is enabled', () => {
@@ -3020,9 +3083,11 @@ describe('EmptySession', () => {
 
       const model = screen.getByTestId('model-selector')
       const voice = screen.getByTestId('voice-input')
+      const optimize = screen.getByTestId('prompt-optimize')
       const run = screen.getByRole('button', { name: 'Run' })
       expect(model.nextElementSibling).toBe(voice)
-      expect(voice.nextElementSibling).toBe(run)
+      expect(voice.nextElementSibling).toBe(optimize)
+      expect(optimize.nextElementSibling).toBe(run)
     })
 
     it('does not render the microphone until dictation is ready', () => {
@@ -3887,6 +3952,106 @@ describe('EmptySession', () => {
         capabilities: previousConn.capabilities,
       })
     }
+  })
+
+  it('shows prompt optimization immediately on a new draft session and optimizes without creating a session', async () => {
+    mocks.optimizeDraftPrompt.mockReset()
+    mocks.optimizeDraftPrompt.mockResolvedValueOnce({
+      requestId: 'draft-1',
+      optimizedPrompt: 'Inspect the login form and add validation error handling.',
+    })
+    useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, {
+      providerId: 'provider-1',
+      modelId: 'claude-sonnet-4-5',
+    })
+
+    render(<EmptySession initialWorkDir="/workspace/project" />)
+
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix login form', 'fix login form'.length)
+
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the login form and add validation error handling.')
+    })
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.optimizeDraftPrompt).toHaveBeenCalledWith(
+      {
+        requestId: expect.any(String),
+        prompt: 'fix login form',
+        workDir: '/workspace/project',
+        providerId: 'provider-1',
+        modelId: 'claude-sonnet-4-5',
+      },
+      expect.any(AbortSignal),
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore' }))
+    await waitFor(() => {
+      expect(getComposerText()).toBe('fix login form')
+    })
+
+    // Pressing Escape while a draft optimization is in flight cancels it.
+    let signalRef: AbortSignal | undefined
+    mocks.optimizeDraftPrompt.mockImplementationOnce((_body, signal) => {
+      signalRef = signal
+      return new Promise(() => {})
+    })
+    fireEvent.click(screen.getByTestId('prompt-optimize-button'))
+    await screen.findByRole('button', { name: 'Cancel prompt optimization' })
+    fireEvent.keyDown(getComposerElement(), { key: 'Escape' })
+    expect(signalRef?.aborted).toBe(true)
+    expect(mocks.cancelOptimizeDraftPrompt).toHaveBeenCalledWith(expect.any(String))
+  })
+
+  it('supports draft prompt optimization when Antigravity engine is selected', async () => {
+    mocks.optimizeDraftPrompt.mockReset()
+    mocks.optimizeDraftPrompt.mockResolvedValueOnce({
+      requestId: 'draft-agy-1',
+      optimizedPrompt: 'Inspect the Antigravity ACP login handler and add tests.',
+    })
+    useProviderStore.setState({
+      antigravityEnabled: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+        currentModelId: 'gemini-3-pro',
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3-pro',
+    })
+
+    render(<EmptySession initialWorkDir="/workspace/project" />)
+
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix agy login', 'fix agy login'.length)
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the Antigravity ACP login handler and add tests.')
+    })
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.optimizeDraftPrompt).toHaveBeenCalledWith(
+      {
+        requestId: expect.any(String),
+        prompt: 'fix agy login',
+        workDir: '/workspace/project',
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3-pro',
+      },
+      expect.any(AbortSignal),
+    )
   })
 
 })

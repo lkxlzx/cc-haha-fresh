@@ -58,6 +58,8 @@ function getStoredSidebarWidth(): number {
   return SIDEBAR_DEFAULT_WIDTH
 }
 
+export type GeneralSettingsCategory = 'appearance' | 'workflow' | 'agent' | 'desktop' | 'network'
+
 const SETTINGS_TABS = [
   'providers',
   'serverConnection',
@@ -288,7 +290,7 @@ export type Toast = {
 }
 
 export type MarketTarget = {
-  section: 'plugins' | 'skills'
+  section: 'all' | 'connectors' | 'plugins' | 'skills'
   /** Open this connector's detail once the catalog loads. */
   connectorId?: string
 }
@@ -358,6 +360,7 @@ type UIStore = {
   activeView: ActiveView
   activeSettingsTab: SettingsTab
   pendingSettingsTab: SettingsTab | null
+  pendingGeneralSettingsCategory: GeneralSettingsCategory | null
   pendingMemoryPath: string | null
   /** Where the extension market should open next (set by the composer + menu). */
   pendingMarketTarget: MarketTarget | null
@@ -383,6 +386,7 @@ type UIStore = {
   setActiveView: (view: ActiveView) => void
   setActiveSettingsTab: (tab: SettingsTab) => void
   setPendingSettingsTab: (tab: SettingsTab | null) => void
+  setPendingGeneralSettingsCategory: (category: GeneralSettingsCategory | null) => void
   setPendingMemoryPath: (path: string | null) => void
   setPendingMarketTarget: (target: MarketTarget | null) => void
   requestNewSession: () => void
@@ -416,6 +420,7 @@ export const useUIStore = create<UIStore>((set) => ({
   activeView: 'code',
   activeSettingsTab: getStoredSettingsTab(),
   pendingSettingsTab: null,
+  pendingGeneralSettingsCategory: null,
   pendingMemoryPath: null,
   pendingMarketTarget: null,
   newSessionRequest: 0,
@@ -498,6 +503,7 @@ export const useUIStore = create<UIStore>((set) => ({
     set({ activeSettingsTab: tab })
   },
   setPendingSettingsTab: (tab) => set({ pendingSettingsTab: tab }),
+  setPendingGeneralSettingsCategory: (category) => set({ pendingGeneralSettingsCategory: category }),
   setPendingMemoryPath: (path) => set({ pendingMemoryPath: path }),
   setPendingMarketTarget: (target) => set({ pendingMarketTarget: target }),
   startNewSessionDraft: (workDir) => set(state => {
