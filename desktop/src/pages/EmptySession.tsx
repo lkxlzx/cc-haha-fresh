@@ -69,7 +69,7 @@ import {
 } from '../lib/antigravityPreferences'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
 import { isTouchH5Document } from '../lib/touchH5'
-import { getSessionBrowsablePath } from '../lib/sessionWorkspace'
+import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../lib/sessionWorkspace'
 import {
   normalizeRuntimeSelection,
   resolveActiveProviderRuntimeSelection,
@@ -106,6 +106,8 @@ import {
 } from '../components/chat/composerUtils'
 import { ComposerCapabilityMenu } from '@/components/chat/ComposerCapabilityMenu'
 import { MobileComposerSheet, type MobileComposerSetting } from '@/components/chat/MobileComposerSheet'
+import { PromptOptimizeButton } from '@/components/chat/PromptOptimizeButton'
+import { isOptimizablePrompt, usePromptOptimize } from '@/components/chat/usePromptOptimize'
 import { useCapabilityMenu } from '@/components/chat/useCapabilityMenu'
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
 import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
@@ -303,12 +305,20 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [workDir, setWorkDir] = useState(initialWorkDir)
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null)
+  const [branchAutomatic, setBranchAutomatic] = useState(false)
+  const branchAutomaticRef = useRef(false)
+  const handleBranchAutomaticChange = useCallback((automatic: boolean) => {
+    branchAutomaticRef.current = automatic
+    setBranchAutomatic(automatic)
+  }, [])
   const [useWorktree, setUseWorktree] = useState(false)
   // Same rule as picking a folder: hold Send until its repository is read.
   const [repositoryLaunchReady, setRepositoryLaunchReady] = useState(!initialWorkDir)
   const applyWorkDir = (nextWorkDir: string) => {
     setWorkDir(nextWorkDir)
     setSelectedBranch(null)
+    branchAutomaticRef.current = false
+    setBranchAutomatic(false)
     setUseWorktree(false)
     setRepositoryLaunchReady(!nextWorkDir)
   }
@@ -355,7 +365,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   }, [isSubmitting, visible])
   const materializingRef = useRef<{
     revision: number | undefined
-    promise: Promise<{ sessionId: string, ownedDraft: boolean } | null>
+    promise: Promise<{
+      sessionId: string
+      ownedDraft: boolean
+      launchBranch: string | null
+      launchBranchAutomatic: boolean
+      launchUseWorktree: boolean
+    } | null>
   } | null>(null)
   const workspaceRequestInFlightRef = useRef(new Set<number>())
   const runSubmittingRef = useRef(false)
@@ -526,10 +542,78 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     },
   })
 
+  const applyOptimizedDraft = useCallback((
+    text: string,
+    nextMentions: ComposerMention[],
+    options?: { flash?: boolean },
+  ) => {
+    promptHistory.resetHistory()
+    draftComposerRef.current = {
+      ...draftComposerRef.current,
+      input: text,
+      mentions: nextMentions,
+    }
+    if (composerRef.current) {
+      composerRef.current.replaceContentWithHistory(text, nextMentions, options)
+    } else {
+      setInput(text)
+      setMentions(nextMentions)
+    }
+    setSlashMenuOpen(false)
+    setFileSearchOpen(false)
+    setAtFilter('')
+    setAtCursorPos(-1)
+    requestAnimationFrame(() => {
+      if (visible) composerRef.current?.focus()
+    })
+  }, [promptHistory.resetHistory, visible])
+
+  const getPromptOptimizeDraft = useCallback(
+    () => ({
+      text: draftComposerRef.current.input,
+      mentions: draftComposerRef.current.mentions,
+    }),
+    [],
+  )
+
+  const getPromptOptimizeDraftContext = useCallback(() => {
+    const selection = isAntigravity
+      ? (draftRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+          ? draftRuntimeSelection
+          : { providerId: ANTIGRAVITY_ACP_PROVIDER_ID, modelId: antigravity?.currentModelId })
+      : (draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID
+          ? draftRuntimeSelection
+          : undefined)
+    return {
+      ...(workDir ? { workDir } : {}),
+      ...(selection
+        ? {
+            providerId: selection.providerId,
+            ...(selection.modelId ? { modelId: selection.modelId } : {}),
+          }
+        : {}),
+    }
+  }, [antigravity?.currentModelId, draftRuntimeSelection, isAntigravity, workDir])
+
+  const promptOptimize = usePromptOptimize({
+    sessionId: null,
+    draftContextKey: String(draftRevision ?? 0),
+    getDraftContext: getPromptOptimizeDraftContext,
+    disabled: isSubmitting || dictationLive,
+    getDraft: getPromptOptimizeDraft,
+    applyDraft: applyOptimizedDraft,
+  })
+
+  const canOptimizePrompt =
+    !isSubmitting &&
+    !dictationLive &&
+    isOptimizablePrompt(input)
+
   useEffect(() => {
     if (visible) composerRef.current?.focus()
     else {
       promptHistory.resetHistory()
+      promptOptimize.cancel()
       setPlusMenuOpen(false)
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
@@ -537,7 +621,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       setLocalSlashPanel(null)
       setRemoteLiveViewOpen(false)
     }
-  }, [promptHistory.resetHistory, visible])
+  }, [promptHistory.resetHistory, promptOptimize.cancel, visible])
 
   useDismissable({
     // On a phone the + opens a sheet that closes itself; see ChatInput.
@@ -796,7 +880,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
    * only when this call still owns it, so a late response cannot discard a
    * newer draft.
    */
-  const createDraftSession = useCallback(async (): Promise<{ sessionId: string, ownedDraft: boolean } | null> => {
+  const createDraftSession = useCallback(async (): Promise<{
+    sessionId: string
+    ownedDraft: boolean
+    launchBranch: string | null
+    launchBranchAutomatic: boolean
+    launchUseWorktree: boolean
+  } | null> => {
     const runtimeStore = useSessionRuntimeStore.getState()
     const explicitDraftSelection = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
     const submittedDraft = useUIStore.getState().newSessionDraft
@@ -936,6 +1026,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const launchBranch = selectedBranch && repositoryLaunchRef.current
         ? await repositoryLaunchRef.current.resolveLaunchBranch()
         : selectedBranch
+      const launchBranchAutomatic = Boolean(launchBranch) && branchAutomaticRef.current
       const sessionId = await createSession(
         workDir || undefined,
         {
@@ -964,7 +1055,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           useUIStore.setState({ newSessionDraft: null })
         }
       }
-      return { sessionId, ownedDraft }
+      return {
+        sessionId,
+        ownedDraft,
+        launchBranch,
+        launchBranchAutomatic,
+        launchUseWorktree: useWorktree,
+      }
     } catch (error) {
       addToast({
         type: 'error',
@@ -1015,6 +1112,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const handleSubmit = async () => {
     const text = input.trim()
     if (!canSubmit || !visible) return
+    promptOptimize.notifyDraftChanged()
     if (isLean && isUnsupportedLeanSlashInput(text, [...allSlashCommands, ...slashCommands, ...getLocalizedFallbackCommands(t)], listedLeanNames)) {
       addToast({ type: 'info', message: t('agentProfile.draftCommandUnavailable') })
       return
@@ -1128,6 +1226,17 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const materialized = await materializeDraftSession()
       if (!materialized) return
       const { sessionId, ownedDraft } = materialized
+      const sentFirstMessage = Boolean(serializedText || attachmentPayload.length > 0)
+      if (!sentFirstMessage && workDir) {
+        const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
+        const launchWorkDir = getSessionSeedWorkDir(createdSession) || workDir
+        useChatStore.getState().setRepositoryLaunchDraft(sessionId, {
+          workDir: launchWorkDir,
+          branch: materialized.launchBranch,
+          useWorktree: materialized.launchUseWorktree,
+          branchAutomatic: materialized.launchBranchAutomatic,
+        })
+      }
       if (ownedDraft) {
         if (useTabStore.getState().activeTabId === submittedTabId) {
           setActiveView('code')
@@ -1138,7 +1247,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         useSessionStore.getState().setActiveSession(activeTab?.type === 'session' ? activeTab.sessionId : null)
       }
       connectToSession(sessionId)
-      const sentFirstMessage = Boolean(serializedText || attachmentPayload.length > 0)
       if (sentFirstMessage) {
         sendMessage(sessionId, contentForModel, attachmentPayload, { displayContent: text })
       } else {
@@ -1216,6 +1324,16 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         }
 
         const { sessionId } = materialized
+        const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
+        if (!runAlreadySubmitting && draftWorkDir) {
+          const launchWorkDir = getSessionSeedWorkDir(createdSession) || draftWorkDir
+          useChatStore.getState().setRepositoryLaunchDraft(sessionId, {
+            workDir: launchWorkDir,
+            branch: materialized.launchBranch,
+            useWorktree: materialized.launchUseWorktree,
+            branchAutomatic: materialized.launchBranchAutomatic,
+          })
+        }
         const activeTabId = useTabStore.getState().activeTabId
         if (activeTabId === request.originatingTabId && useUIStore.getState().activeView === request.originatingView) {
           setActiveView('code')
@@ -1244,7 +1362,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           })
         }
 
-        const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
         const bottomCwd = getSessionBrowsablePath(createdSession) ?? draftWorkDir
         const workspace = useWorkspaceStore.getState()
         if (request.action === 'toggle-side') {
@@ -1287,6 +1404,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const handleComposerChange = (value: string, nextMentions: ComposerMention[]) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     draftComposerRef.current = {
       ...draftComposerRef.current,
       input: value,
@@ -1390,6 +1508,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         setSlashMenuOpen(false)
         return true
       }
+    }
+
+    if (promptOptimize.isOptimizing && event.key === 'Escape' && !slashMenuOpen && !fileSearchOpen) {
+      event.preventDefault()
+      promptOptimize.cancel()
+      return true
     }
 
     if (
@@ -1499,6 +1623,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const selectSlashCommand = (command: string) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const option = allSlashCommands.find(item => item.name === command)
     let nextCursor: number
@@ -1528,6 +1653,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const insertSlashCommand = () => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const replacement = insertSlashTrigger(input, cursorPos)
     setInput(replacement.value)
@@ -1542,6 +1668,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const insertSelectedFileMention = (mention: NewComposerMention) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const inserted = insertMentionIntoText(input, mentions, cursorPos, cursorPos, mention)
     setInput(inserted.text)
@@ -2013,6 +2140,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                   onSelectComplete={focusComposerAfterModelSelect}
                 />
                 <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />
+                <PromptOptimizeButton
+                  controller={promptOptimize}
+                  canOptimize={canOptimizePrompt}
+                  mobile={isMobileComposer}
+                />
                 <Button
                   variant="accent"
                   size="md"
@@ -2042,6 +2174,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               onWorkDirChange={handleWorkDirChange}
               branch={selectedBranch}
               onBranchChange={setSelectedBranch}
+              branchAutomatic={branchAutomatic}
+              onBranchAutomaticChange={handleBranchAutomaticChange}
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
@@ -2071,6 +2205,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               onWorkDirChange={handleWorkDirChange}
               branch={selectedBranch}
               onBranchChange={setSelectedBranch}
+              branchAutomatic={branchAutomatic}
+              onBranchAutomaticChange={handleBranchAutomaticChange}
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
