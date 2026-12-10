@@ -82,7 +82,11 @@ jobs:
       - name: Fetch + merge upstream ${{ needs.detect.outputs.ref }}
         run: |
           git remote add upstream "$UPSTREAM_REPO" || true
-          git fetch upstream --tags --depth=1 2>/dev/null || git fetch upstream --tags
+          # 必须完整抓取（不能 --depth=1）：浅抓的 tag 是「无关联历史」的根提交，
+          # git merge 会直接 fatal: refusing to merge unrelated histories。
+          # 之前正是这里浅抓成功导致 || 兜底不触发，v0.9.2/3/4 全部自动同步失败。
+          git fetch upstream --tags --force
+          git fetch --unshallow 2>/dev/null || true
           set +e
           git merge --no-edit "${{ needs.detect.outputs.ref }}"
           code=$?
