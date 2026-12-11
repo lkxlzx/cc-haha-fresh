@@ -141,5 +141,6 @@ jobs:
       contents: write
     uses: ./.github/workflows/seagull-release-dual.yml
     with:
-      release_tag: seagull-v${{ needs.detect.outputs.ref }}
+      # detect.ref 本身已是 v0.9.x 形式，故此处只加 seagull- 前缀（避免 seagull-vv0.9.x）。
+      release_tag: seagull-${{ needs.detect.outputs.ref }}
       publish_release: true

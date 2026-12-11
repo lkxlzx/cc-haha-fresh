@@ -124,7 +124,8 @@ jobs:
           files: installers/*.exe
           generate_release_notes: true
           draft: false
-          target_commitish: ${{ github.sha }}
+          # 不设 target_commitish：交给 GitHub 默认（仓库默认分支 HEAD）。自动同步运行里
+          # github.sha 是运行开始时的旧 main，指向它会漏掉本次刚合并的提交。
           # 优先用调用方显式传入的 release_tag；否则 tag-push 用 ref_name；手动 dispatch 用 run_number 兜底。
           tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || format('seagull-ci-{0}', github.run_number)) }}
           body: |
